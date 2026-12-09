@@ -5,11 +5,13 @@ use crate::code::lang::{Lang, is_repo_doc_markdown, is_skipped_dir_name, normali
 use crate::code::linker::{PendingEdgeMeta, resolve_source_edges};
 use crate::db::Db;
 use crate::error::{BrainError, Result};
-use crate::text::now_unix;
+use crate::text::{
+    escape_like, join_rel_path, now_unix, strip_verbatim_prefix, validate_source_segment,
+};
 use crate::types::{IndexRepoParams, IndexReport, SourceKind};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -42,10 +44,14 @@ struct CandidateFile {
     size_bytes: i64,
     kind: DiscoveredKind,
     existing_hash: Option<String>,
+    is_existing_file: bool,
 }
 
 enum ParseOutcome {
-    Parsed(Box<ExtractedFile>),
+    Parsed {
+        file: Box<ExtractedFile>,
+        is_existing_file: bool,
+    },
     UnchangedContent {
         rel_path: String,
         mtime_ns: i64,
@@ -54,13 +60,46 @@ enum ParseOutcome {
     SkippedBinaryOrInvalid,
 }
 
+#[derive(Default)]
+struct DeleteTouchOut {
+    affected_file_ids: HashSet<i64>,
+    removed_symbol_names: HashSet<String>,
+    files_removed: usize,
+}
+
+#[derive(Default)]
+struct BatchWriteOut {
+    affected_file_ids: HashSet<i64>,
+    new_edges_meta: Vec<PendingEdgeMeta>,
+    imports_by_file: Vec<(i64, Vec<ExtractedImport>)>,
+    changed_symbol_names: HashSet<String>,
+    files_indexed: usize,
+    symbols_indexed: usize,
+    edges_indexed: usize,
+    chunks_indexed: usize,
+    any_doc_indexed: bool,
+}
+
+/// Validate a repo source name (explicit or derived from directory basename).
+/// Rejects reserved names `"vault"` and `"global"` (case-insensitive) and invalid path segments.
+pub(crate) fn validate_repo_source_name(raw: &str) -> Result<String> {
+    let valid = validate_source_segment(raw)?;
+    if valid.eq_ignore_ascii_case("vault") || valid.eq_ignore_ascii_case("global") {
+        return Err(BrainError::InvalidArgument(format!(
+            "cannot register a code repository with reserved source name `{valid}`"
+        )));
+    }
+    Ok(valid)
+}
+
 /// Index (or incrementally re-index) a repository directory.
 pub fn index_repo(db: &Db, params: IndexRepoParams) -> Result<IndexReport> {
     let started = Instant::now();
     let raw_path = PathBuf::from(&params.path);
-    let root_path = fs::canonicalize(&raw_path).map_err(|e| {
+    let canon = fs::canonicalize(&raw_path).map_err(|e| {
         BrainError::InvalidPath(raw_path.clone(), format!("cannot access repo root: {e}"))
     })?;
+    let root_path = strip_verbatim_prefix(&canon);
     if !root_path.is_dir() {
         return Err(BrainError::InvalidPath(
             root_path,
@@ -68,7 +107,7 @@ pub fn index_repo(db: &Db, params: IndexRepoParams) -> Result<IndexReport> {
         ));
     }
 
-    let source_name = params
+    let raw_source_name = params
         .name
         .as_deref()
         .map(str::trim)
@@ -81,6 +120,7 @@ pub fn index_repo(db: &Db, params: IndexRepoParams) -> Result<IndexReport> {
                 .unwrap_or("repo")
                 .to_string()
         });
+    let source_name = validate_repo_source_name(&raw_source_name)?;
     let root_str = root_path.to_string_lossy().to_string();
 
     let source_id = db.with_write_tx(|tx| {
@@ -160,9 +200,11 @@ pub fn index_repo(db: &Db, params: IndexRepoParams) -> Result<IndexReport> {
 
         seen_rel_paths.insert(rel_path.clone());
 
+        let prev_row = existing.get(&rel_path);
+
         // Stage 1 skip: unchanged `(mtime_ns, size_bytes)` when not doing `--full`.
         if !params.full
-            && let Some(prev) = existing.get(&rel_path)
+            && let Some(prev) = prev_row
             && prev.mtime_ns == mtime_ns
             && prev.size_bytes == size_bytes
         {
@@ -173,7 +215,7 @@ pub fn index_repo(db: &Db, params: IndexRepoParams) -> Result<IndexReport> {
         let existing_hash = if params.full {
             None
         } else {
-            existing.get(&rel_path).map(|e| e.blake3.clone())
+            prev_row.map(|e| e.blake3.clone())
         };
 
         candidates.push(CandidateFile {
@@ -183,6 +225,7 @@ pub fn index_repo(db: &Db, params: IndexRepoParams) -> Result<IndexReport> {
             size_bytes,
             kind,
             existing_hash,
+            is_existing_file: prev_row.is_some(),
         });
     }
 
@@ -220,6 +263,8 @@ pub fn index_repo(db: &Db, params: IndexRepoParams) -> Result<IndexReport> {
 
 /// Incrementally re-index (or prune) a specific subset of repository-relative paths.
 /// Used by lazy `ensure_fresh` and the `notify` file watcher.
+/// Queries ONLY the requested paths from `files`, skips re-hashing when `(mtime_ns, size_bytes)`
+/// is unchanged, skips empty write txns, and updates `head_commit` when it has moved.
 pub fn index_specific_paths(
     db: &Db,
     source_id: i64,
@@ -228,10 +273,10 @@ pub fn index_specific_paths(
     rel_paths: &[String],
 ) -> Result<IndexReport> {
     let started = Instant::now();
-    let existing = load_existing_files(db, source_id)?;
+    let clean_root = strip_verbatim_prefix(root_path);
     let mut report = IndexReport {
         source: source_name.to_string(),
-        root_path: root_path.to_string_lossy().to_string(),
+        root_path: clean_root.to_string_lossy().to_string(),
         ..Default::default()
     };
 
@@ -244,6 +289,9 @@ pub fn index_specific_paths(
         }
     }
 
+    // Load ONLY the requested paths from `files` (instead of scanning all rows for this source).
+    let existing = load_existing_files_subset(db, source_id, &unique_paths)?;
+
     let mut candidates = Vec::new();
     let mut deleted_file_ids = Vec::new();
 
@@ -252,9 +300,11 @@ pub fn index_specific_paths(
         if rel_path.split('/').any(is_skipped_dir_name) {
             continue;
         }
-        let abs_path = root_path.join(&rel_path);
+        let abs_path = join_rel_path(&clean_root, &rel_path);
+        let prev_row = existing.get(&rel_path);
+
         if !abs_path.exists() || !abs_path.is_file() {
-            if let Some(prev) = existing.get(&rel_path) {
+            if let Some(prev) = prev_row {
                 deleted_file_ids.push(prev.id);
             }
             continue;
@@ -273,44 +323,62 @@ pub fn index_specific_paths(
         let Ok(meta) = fs::metadata(&abs_path) else {
             continue;
         };
-        if meta.len() > MAX_FILE_BYTES {
+        let size_u64 = meta.len();
+        if size_u64 > MAX_FILE_BYTES {
             report.files_skipped_ignored_or_large += 1;
-            if let Some(prev) = existing.get(&rel_path) {
+            if let Some(prev) = prev_row {
                 deleted_file_ids.push(prev.id);
             }
             continue;
         }
 
-        // For explicitly reported dirty paths, always perform Stage 2 blake3 check
-        // (bypassing mtime fast-skip in case an edit occurred within the same filesystem tick).
-        let existing_hash = existing.get(&rel_path).map(|e| e.blake3.clone());
+        let mtime_ns = metadata_mtime_ns(&meta);
+        let size_bytes = size_u64 as i64;
+
+        // Stage 1 skip: unchanged `(mtime_ns, size_bytes)` avoids re-hashing persistently dirty files.
+        if let Some(prev) = prev_row
+            && prev.mtime_ns == mtime_ns
+            && prev.size_bytes == size_bytes
+        {
+            report.files_skipped_unchanged += 1;
+            continue;
+        }
+
         candidates.push(CandidateFile {
             rel_path,
             abs_path,
-            mtime_ns: metadata_mtime_ns(&meta),
-            size_bytes: meta.len() as i64,
+            mtime_ns,
+            size_bytes,
             kind,
-            existing_hash,
+            existing_hash: prev_row.map(|e| e.blake3.clone()),
+            is_existing_file: prev_row.is_some(),
         });
     }
 
-    if !candidates.is_empty() || !deleted_file_ids.is_empty() {
+    let did_work = if !candidates.is_empty() || !deleted_file_ids.is_empty() {
         apply_index_batch(
             db,
             source_id,
             source_name,
-            root_path,
+            &clean_root,
             candidates,
             deleted_file_ids,
             &mut report,
         )?;
+        report.files_indexed > 0 || report.files_removed > 0
+    } else {
+        false
+    };
 
-        let head_commit = git_head_commit(root_path).unwrap_or_default();
+    // Update `head_commit` only if work was done OR `head_commit` actually changed (skip empty write txns).
+    let current_head = git_head_commit(&clean_root).unwrap_or_default();
+    let stored_head = load_source_head_commit(db, source_id)?;
+    if did_work || (!current_head.is_empty() && current_head != stored_head) {
         let now = now_unix();
         db.with_write_tx(|tx| {
             tx.execute(
                 "UPDATE sources SET head_commit = ?2, last_indexed_at = ?3 WHERE id = ?1",
-                params![source_id, head_commit, now],
+                params![source_id, current_head, now],
             )?;
             Ok(())
         })?;
@@ -338,12 +406,15 @@ fn apply_index_batch(
         .map(|cand| parse_candidate(source_name, cand))
         .collect();
 
-    let mut parsed_files: Vec<ExtractedFile> = Vec::new();
+    let mut parsed_files: Vec<(ExtractedFile, bool)> = Vec::new();
     let mut mtime_touch_only: Vec<(String, i64, i64)> = Vec::new();
 
     for outcome in outcomes {
         match outcome {
-            ParseOutcome::Parsed(ef) => parsed_files.push(*ef),
+            ParseOutcome::Parsed {
+                file,
+                is_existing_file,
+            } => parsed_files.push((*file, is_existing_file)),
             ParseOutcome::UnchangedContent {
                 rel_path,
                 mtime_ns,
@@ -360,19 +431,35 @@ fn apply_index_batch(
 
     // -----------------------------------------------------------------------
     // Phase 2: Batched SQLite writes (~200 files/batch)
+    // Pure retry-safe closures: accumulate into local structs and merge ONLY
+    // after `with_write_tx` commits cleanly.
     // -----------------------------------------------------------------------
     let mut affected_file_ids: HashSet<i64> = HashSet::new();
     let mut new_edges_meta: Vec<PendingEdgeMeta> = Vec::new();
     let mut imports_by_file: HashMap<i64, Vec<ExtractedImport>> = HashMap::new();
-    let mut newly_added_symbol_names: HashSet<String> = HashSet::new();
+    let mut changed_symbol_names: HashSet<String> = HashSet::new();
+    let mut any_doc_indexed = false;
     let now = now_unix();
 
-    // 2a) Prune deleted files & touch mtime-only files
+    // 2a) Prune deleted files (+ their stale embeddings) & touch mtime-only files
     if !deleted_file_ids.is_empty() || !mtime_touch_only.is_empty() {
-        db.with_write_tx(|tx| {
+        let del_out = db.with_write_tx(|tx| {
+            let mut local = DeleteTouchOut::default();
             for &fid in &deleted_file_ids {
-                record_incoming_edge_files(tx, source_id, fid, &mut affected_file_ids)?;
+                record_incoming_edge_files(tx, source_id, fid, &mut local.affected_file_ids)?;
+                // Collect removed symbol names so unique_export resolution can re-evaluate.
+                {
+                    let mut sym_stmt = tx.prepare_cached(
+                        "SELECT DISTINCT name FROM symbols WHERE file_id = ?1",
+                    )?;
+                    let rows = sym_stmt.query_map(params![fid], |r| r.get::<_, String>(0))?;
+                    for r in rows {
+                        local.removed_symbol_names.insert(r?);
+                    }
+                }
+                delete_file_embeddings(tx, fid)?;
                 tx.execute("DELETE FROM files WHERE id = ?1", params![fid])?;
+                local.files_removed += 1;
             }
             let mut touch_stmt = tx.prepare_cached(
                 "UPDATE files SET mtime_ns = ?1, size_bytes = ?2, indexed_at = ?3
@@ -381,28 +468,44 @@ fn apply_index_batch(
             for (rel, mtime_ns, size_bytes) in &mtime_touch_only {
                 touch_stmt.execute(params![mtime_ns, size_bytes, now, source_id, rel])?;
             }
-            Ok(())
+            Ok(local)
         })?;
-        report.files_removed += deleted_file_ids.len();
+        affected_file_ids.extend(del_out.affected_file_ids);
+        changed_symbol_names.extend(del_out.removed_symbol_names);
+        report.files_removed += del_out.files_removed;
     }
 
     // 2b) Upsert parsed files in batches of WRITE_BATCH_SIZE
     for batch in parsed_files.chunks(WRITE_BATCH_SIZE) {
-        db.with_write_tx(|tx| {
-            for ef in batch {
+        let batch_out = db.with_write_tx(|tx| {
+            let mut local = BatchWriteOut::default();
+            for (ef, is_existing_file) in batch {
                 let file_id = upsert_file_row(tx, source_id, ef, now)?;
 
-                // Capture other files whose edges currently point to symbols in this file
-                // before we delete and re-insert this file's symbols.
-                record_incoming_edge_files(tx, source_id, file_id, &mut affected_file_ids)?;
-
-                tx.execute("DELETE FROM symbol_edges WHERE file_id = ?1", params![file_id])?;
-                tx.execute("DELETE FROM symbols WHERE file_id = ?1", params![file_id])?;
-                tx.execute("DELETE FROM pages WHERE file_id = ?1", params![file_id])?;
-                tx.execute("DELETE FROM chunks WHERE file_id = ?1", params![file_id])?;
+                // Track prior symbols for existing files to compute minimal `changed_symbol_names`
+                // and skip `record_incoming_edge_files` + embedding deletion for brand-new files.
+                let mut old_sym_sigs: HashSet<(String, bool)> = HashSet::new();
+                if *is_existing_file {
+                    record_incoming_edge_files(tx, source_id, file_id, &mut local.affected_file_ids)?;
+                    {
+                        let mut old_stmt = tx.prepare_cached(
+                            "SELECT name, is_exported FROM symbols WHERE file_id = ?1",
+                        )?;
+                        let rows = old_stmt.query_map(params![file_id], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+                        })?;
+                        for r in rows {
+                            old_sym_sigs.insert(r?);
+                        }
+                    }
+                    delete_file_embeddings(tx, file_id)?;
+                    tx.execute("DELETE FROM symbol_edges WHERE file_id = ?1", params![file_id])?;
+                    tx.execute("DELETE FROM symbols WHERE file_id = ?1", params![file_id])?;
+                }
 
                 // Insert symbols
                 let mut local_to_db_id: Vec<i64> = Vec::with_capacity(ef.symbols.len());
+                let mut new_sym_sigs: HashSet<(String, bool)> = HashSet::with_capacity(ef.symbols.len());
                 {
                     let mut sym_stmt = tx.prepare_cached(
                         "INSERT INTO symbols(
@@ -426,10 +529,19 @@ fn apply_index_batch(
                         ])?;
                         let sym_id = tx.last_insert_rowid();
                         local_to_db_id.push(sym_id);
-                        newly_added_symbol_names.insert(sym.name.clone());
+                        let sig = (sym.name.clone(), sym.is_exported);
+                        if !old_sym_sigs.contains(&sig) {
+                            local.changed_symbol_names.insert(sym.name.clone());
+                        }
+                        new_sym_sigs.insert(sig);
                     }
                 }
-                report.symbols_indexed += ef.symbols.len();
+                for (old_name, old_exp) in old_sym_sigs {
+                    if !new_sym_sigs.contains(&(old_name.clone(), old_exp)) {
+                        local.changed_symbol_names.insert(old_name);
+                    }
+                }
+                local.symbols_indexed += ef.symbols.len();
 
                 // Insert edges (unresolved initially; resolved in Phase 3)
                 {
@@ -452,7 +564,7 @@ fn apply_index_batch(
                             edge.kind,
                         ])?;
                         let edge_id = tx.last_insert_rowid();
-                        new_edges_meta.push(PendingEdgeMeta {
+                        local.new_edges_meta.push(PendingEdgeMeta {
                             edge_id,
                             file_id,
                             caller_symbol_id,
@@ -463,14 +575,15 @@ fn apply_index_batch(
                         });
                     }
                 }
-                report.edges_indexed += ef.edges.len();
+                local.edges_indexed += ef.edges.len();
 
                 if !ef.imports.is_empty() {
-                    imports_by_file.insert(file_id, ef.imports.clone());
+                    local.imports_by_file.push((file_id, ef.imports.clone()));
                 }
 
-                // Insert repo doc page & chunks if Markdown doc
+                // Upsert repo doc page preserving `pages.id` across edits!
                 if let Some(ref doc) = ef.doc_page {
+                    local.any_doc_indexed = true;
                     tx.execute(
                         "INSERT INTO pages(
                             slug, source_id, file_id, title, kind,
@@ -490,7 +603,27 @@ fn apply_index_batch(
                         params![doc.slug],
                         |r| r.get(0),
                     )?;
+
+                    // Delete stale chunk embeddings for this page (in case page_id matched by slug),
+                    // then replace chunks & outgoing links without deleting `pages` row itself.
+                    tx.execute(
+                        "DELETE FROM embeddings
+                         WHERE target_kind = 'chunk'
+                           AND target_id IN (SELECT id FROM chunks WHERE page_id = ?1 OR file_id = ?2)",
+                        params![page_id, file_id],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM chunks WHERE page_id = ?1 OR file_id = ?2",
+                        params![page_id, file_id],
+                    )?;
                     tx.execute("DELETE FROM links WHERE src_page_id = ?1", params![page_id])?;
+
+                    // Backfill incoming links targeting this doc page's slug.
+                    tx.execute(
+                        "UPDATE links SET dst_page_id = ?1
+                         WHERE dst_slug = ?2 AND dst_page_id IS NULL",
+                        params![page_id, doc.slug],
+                    )?;
 
                     {
                         let mut chunk_stmt = tx.prepare_cached(
@@ -515,7 +648,7 @@ fn apply_index_batch(
                             ])?;
                         }
                     }
-                    report.chunks_indexed += doc.chunks.len();
+                    local.chunks_indexed += doc.chunks.len();
 
                     if !doc.code_refs.is_empty() {
                         let mut link_stmt = tx.prepare_cached(
@@ -526,19 +659,37 @@ fn apply_index_batch(
                             link_stmt.execute(params![page_id, sym_ref, ctx])?;
                         }
                     }
+                } else if *is_existing_file {
+                    tx.execute("DELETE FROM chunks WHERE file_id = ?1", params![file_id])?;
+                    tx.execute("DELETE FROM pages WHERE file_id = ?1", params![file_id])?;
                 }
 
-                report.files_indexed += 1;
+                local.files_indexed += 1;
             }
-            Ok(())
+            Ok(local)
         })?;
+
+        // Merge batch output ONLY after transaction committed!
+        affected_file_ids.extend(batch_out.affected_file_ids);
+        new_edges_meta.extend(batch_out.new_edges_meta);
+        for (fid, imps) in batch_out.imports_by_file {
+            imports_by_file.insert(fid, imps);
+        }
+        changed_symbol_names.extend(batch_out.changed_symbol_names);
+        report.files_indexed += batch_out.files_indexed;
+        report.symbols_indexed += batch_out.symbols_indexed;
+        report.edges_indexed += batch_out.edges_indexed;
+        report.chunks_indexed += batch_out.chunks_indexed;
+        any_doc_indexed |= batch_out.any_doc_indexed;
     }
 
     // -----------------------------------------------------------------------
-    // Phase 3: Cross-file Linker + Vault `links.dst_symbol_id` Backfill
+    // Phase 3: Cross-file Linker + Vault/Doc `links.dst_symbol_id` Backfill
     // -----------------------------------------------------------------------
-    if !new_edges_meta.is_empty() || !affected_file_ids.is_empty() || !newly_added_symbol_names.is_empty()
-    {
+    let need_link = !new_edges_meta.is_empty()
+        || !affected_file_ids.is_empty()
+        || !changed_symbol_names.is_empty();
+    if need_link {
         report.edges_resolved = resolve_source_edges(
             db,
             source_id,
@@ -546,11 +697,29 @@ fn apply_index_batch(
             new_edges_meta,
             imports_by_file,
             affected_file_ids,
-            &newly_added_symbol_names,
+            &changed_symbol_names,
         )?;
+    }
+    if need_link || any_doc_indexed {
         backfill_link_symbols(db, source_id)?;
     }
 
+    Ok(())
+}
+
+fn delete_file_embeddings(tx: &rusqlite::Transaction<'_>, file_id: i64) -> Result<()> {
+    tx.execute(
+        "DELETE FROM embeddings
+         WHERE target_kind = 'symbol'
+           AND target_id IN (SELECT id FROM symbols WHERE file_id = ?1)",
+        params![file_id],
+    )?;
+    tx.execute(
+        "DELETE FROM embeddings
+         WHERE target_kind = 'chunk'
+           AND target_id IN (SELECT id FROM chunks WHERE file_id = ?1)",
+        params![file_id],
+    )?;
     Ok(())
 }
 
@@ -601,7 +770,10 @@ fn parse_candidate(source_name: &str, cand: CandidateFile) -> ParseOutcome {
             cand.size_bytes,
         ),
     };
-    ParseOutcome::Parsed(Box::new(extracted))
+    ParseOutcome::Parsed {
+        file: Box::new(extracted),
+        is_existing_file: cand.is_existing_file,
+    }
 }
 
 fn load_existing_files(db: &Db, source_id: i64) -> Result<HashMap<String, ExistingFileRow>> {
@@ -626,6 +798,60 @@ fn load_existing_files(db: &Db, source_id: i64) -> Result<HashMap<String, Existi
         map.insert(normalize_rel_path(&rel), info);
     }
     Ok(map)
+}
+
+fn load_existing_files_subset(
+    db: &Db,
+    source_id: i64,
+    rel_paths: &[String],
+) -> Result<HashMap<String, ExistingFileRow>> {
+    let mut map = HashMap::new();
+    if rel_paths.is_empty() {
+        return Ok(map);
+    }
+    let conn = db.connect()?;
+    for chunk in rel_paths.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT id, rel_path, blake3, mtime_ns, size_bytes
+             FROM files
+             WHERE source_id = ? AND rel_path IN ({placeholders})"
+        );
+        let mut vals = Vec::with_capacity(chunk.len() + 1);
+        vals.push(Value::Integer(source_id));
+        for p in chunk {
+            vals.push(Value::Text(p.clone()));
+        }
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(vals), |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                ExistingFileRow {
+                    id: row.get(0)?,
+                    blake3: row.get(2)?,
+                    mtime_ns: row.get(3)?,
+                    size_bytes: row.get(4)?,
+                },
+            ))
+        })?;
+        for r in rows {
+            let (rel, info) = r?;
+            map.insert(normalize_rel_path(&rel), info);
+        }
+    }
+    Ok(map)
+}
+
+fn load_source_head_commit(db: &Db, source_id: i64) -> Result<String> {
+    let conn = db.connect()?;
+    let head: Option<String> = conn
+        .query_row(
+            "SELECT head_commit FROM sources WHERE id = ?1",
+            params![source_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(head.unwrap_or_default())
 }
 
 fn upsert_file_row(
@@ -669,9 +895,9 @@ fn record_incoming_edge_files(
 ) -> Result<()> {
     let mut stmt = tx.prepare_cached(
         "SELECT DISTINCT e.file_id
-         FROM symbol_edges e
-         JOIN symbols s ON s.id = e.callee_symbol_id
-         WHERE e.source_id = ?1 AND s.file_id = ?2 AND e.file_id != ?2",
+         FROM symbols s
+         CROSS JOIN symbol_edges e ON e.callee_symbol_id = s.id
+         WHERE s.file_id = ?2 AND e.source_id = ?1 AND e.file_id != ?2",
     )?;
     let rows = stmt.query_map(params![source_id, target_file_id], |r| r.get::<_, i64>(0))?;
     for r in rows {
@@ -681,23 +907,26 @@ fn record_incoming_edge_files(
 }
 
 /// Backfill `links.dst_symbol_id` across vault & doc pages wherever `links.dst_symbol`
-/// matches an indexed symbol (preferring symbols in the same source or newly indexed source).
+/// is unresolved (`dst_symbol_id IS NULL`). Resolves on a read connection first and opens
+/// a short write transaction only when there are concrete updates to apply.
 pub fn backfill_link_symbols(db: &Db, preferred_source_id: i64) -> Result<()> {
-    db.with_write_tx(|tx| {
-        let mut pending: Vec<(i64, i64, String, Option<i64>)> = Vec::new();
+    let updates: Vec<(i64, i64)> = {
+        let conn = db.connect()?;
+        let mut pending: Vec<(i64, i64, String)> = Vec::new();
         {
-            let mut stmt = tx.prepare(
-                "SELECT l.id, p.source_id, l.dst_symbol, l.dst_symbol_id
+            let mut stmt = conn.prepare(
+                "SELECT l.id, p.source_id, l.dst_symbol
                  FROM links l
                  JOIN pages p ON p.id = l.src_page_id
-                 WHERE l.dst_symbol IS NOT NULL AND l.dst_symbol != ''",
+                 WHERE l.dst_symbol IS NOT NULL
+                   AND l.dst_symbol != ''
+                   AND l.dst_symbol_id IS NULL",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, i64>(1)?,
                     row.get::<_, String>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
                 ))
             })?;
             for r in rows {
@@ -709,50 +938,72 @@ pub fn backfill_link_symbols(db: &Db, preferred_source_id: i64) -> Result<()> {
             return Ok(());
         }
 
-        let mut upd = tx.prepare_cached("UPDATE links SET dst_symbol_id = ?1 WHERE id = ?2")?;
-        for (link_id, page_source_id, dst_symbol, current_sym_id) in pending {
-            // Only resolve when unset (note: deleting old symbols sets dst_symbol_id to NULL via ON DELETE SET NULL).
-            if current_sym_id.is_some() {
-                continue;
-            }
+        let mut resolved = Vec::new();
+        for (link_id, page_source_id, dst_symbol) in pending {
             if let Some(matched_id) =
-                resolve_link_symbol(tx, &dst_symbol, page_source_id, preferred_source_id)?
+                resolve_link_symbol(&conn, &dst_symbol, page_source_id, preferred_source_id)?
             {
-                upd.execute(params![matched_id, link_id])?;
+                resolved.push((link_id, matched_id));
             }
         }
-        Ok(())
-    })
+        resolved
+    };
+
+    if updates.is_empty() {
+        return Ok(());
+    }
+
+    for batch in updates.chunks(1000) {
+        db.with_write_tx(|tx| {
+            let mut upd = tx.prepare_cached(
+                "UPDATE links SET dst_symbol_id = ?1 WHERE id = ?2 AND dst_symbol_id IS NULL",
+            )?;
+            for &(link_id, matched_id) in batch {
+                upd.execute(params![matched_id, link_id])?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 fn resolve_link_symbol(
-    tx: &rusqlite::Transaction<'_>,
+    conn: &Connection,
     dst_symbol: &str,
     page_source_id: i64,
     preferred_source_id: i64,
 ) -> Result<Option<i64>> {
-    // 1. Exact qualified_name match
-    if let Some(id) = tx
-        .query_row(
-            "SELECT id FROM symbols
-             WHERE qualified_name = ?1
-             ORDER BY (source_id = ?2) DESC, (source_id = ?3) DESC, is_exported DESC, id ASC
-             LIMIT 1",
-            params![dst_symbol, page_source_id, preferred_source_id],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
-    {
-        return Ok(Some(id));
-    }
+    // Normalize dotted references like `AuthService.verify` -> `AuthService::verify`
+    let normalized = if !dst_symbol.contains('/') && dst_symbol.contains('.') {
+        dst_symbol.replace('.', "::")
+    } else {
+        dst_symbol.to_string()
+    };
 
-    // 2. Suffix qualified_name match when `::` is present (e.g. `AuthService::verify`)
-    if dst_symbol.contains("::") {
-        let pattern = format!("%::{dst_symbol}");
-        if let Some(id) = tx
+    // 1. Exact qualified_name match
+    for cand in [dst_symbol, normalized.as_str()] {
+        if let Some(id) = conn
             .query_row(
                 "SELECT id FROM symbols
-                 WHERE qualified_name LIKE ?1
+                 WHERE qualified_name = ?1
+                 ORDER BY (source_id = ?2) DESC, (source_id = ?3) DESC, is_exported DESC, id ASC
+                 LIMIT 1",
+                params![cand, page_source_id, preferred_source_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Ok(Some(id));
+        }
+    }
+
+    // 2. Suffix qualified_name match when `::` is present (e.g. `AuthService::verify` or `AuthService.verify`)
+    if normalized.contains("::") {
+        let pattern = format!("%::{}", escape_like(&normalized));
+        if let Some(id) = conn
+            .query_row(
+                "SELECT id FROM symbols
+                 WHERE qualified_name LIKE ?1 ESCAPE '\\'
                  ORDER BY (source_id = ?2) DESC, (source_id = ?3) DESC, is_exported DESC, id ASC
                  LIMIT 1",
                 params![pattern, page_source_id, preferred_source_id],
@@ -765,7 +1016,7 @@ fn resolve_link_symbol(
     }
 
     // 3. Exact symbol name match
-    if let Some(id) = tx
+    if let Some(id) = conn
         .query_row(
             "SELECT id FROM symbols
              WHERE name = ?1
@@ -791,9 +1042,10 @@ fn metadata_mtime_ns(meta: &fs::Metadata) -> i64 {
 }
 
 pub(crate) fn git_head_commit(root_path: &Path) -> Option<String> {
+    let clean_root = strip_verbatim_prefix(root_path);
     let output = Command::new("git")
         .arg("-C")
-        .arg(root_path)
+        .arg(&clean_root)
         .args(["rev-parse", "HEAD"])
         .output()
         .ok()?;

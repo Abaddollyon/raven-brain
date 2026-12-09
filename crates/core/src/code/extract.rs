@@ -1,5 +1,5 @@
 use crate::code::lang::{Lang, normalize_rel_path};
-use crate::text::{estimate_tokens, split_identifiers};
+use crate::text::{estimate_tokens, is_windows_reserved_name, normalize_slug, split_identifiers};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser as MdParser, Tag, TagEnd};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Parser};
@@ -145,20 +145,8 @@ pub fn extract_repo_markdown(
     let slug = make_repo_doc_slug(source_name, &norm_path);
     let line_starts = compute_line_starts(content);
 
-    let fallback_title = norm_path
-        .rsplit('/')
-        .next()
-        .unwrap_or(&norm_path)
-        .strip_suffix(".md")
-        .or_else(|| {
-            norm_path
-                .rsplit('/')
-                .next()
-                .unwrap_or(&norm_path)
-                .strip_suffix(".MD")
-        })
-        .unwrap_or(&norm_path)
-        .to_string();
+    let file_name = norm_path.rsplit('/').next().unwrap_or(&norm_path);
+    let fallback_title = strip_md_ext(file_name).to_string();
 
     let mut doc_title: Option<String> = None;
     let mut summary = String::new();
@@ -405,40 +393,95 @@ pub fn extract_repo_markdown(
     }
 }
 
-fn make_repo_doc_slug(source_name: &str, rel_path: &str) -> String {
-    let clean_source: String = source_name
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let without_ext = rel_path
-        .strip_suffix(".md")
-        .or_else(|| rel_path.strip_suffix(".MD"))
-        .unwrap_or(rel_path);
-    let clean_path: String = without_ext
-        .to_ascii_lowercase()
-        .split('/')
-        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
-        .map(|seg| {
-            seg.chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                        c
-                    } else {
-                        '-'
-                    }
-                })
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("/");
-    format!("repo/{clean_source}/{clean_path}")
+fn strip_md_ext(s: &str) -> &str {
+    if s.len() >= 3 && s[s.len() - 3..].eq_ignore_ascii_case(".md") {
+        &s[..s.len() - 3]
+    } else {
+        s
+    }
+}
+
+pub(crate) fn make_repo_doc_slug(source_name: &str, rel_path: &str) -> String {
+    let mut needs_hash = false;
+    let clean_source = sanitize_slug_segment(source_name, "src", &mut needs_hash);
+    let without_ext = strip_md_ext(rel_path);
+
+    let mut clean_segments: Vec<String> = Vec::new();
+    for raw_seg in without_ext.split('/') {
+        if raw_seg.is_empty() || raw_seg == "." || raw_seg == ".." {
+            needs_hash = true;
+            continue;
+        }
+        let cleaned = sanitize_slug_segment(raw_seg, "doc", &mut needs_hash);
+        clean_segments.push(cleaned);
+    }
+    if clean_segments.is_empty() {
+        needs_hash = true;
+        clean_segments.push("doc".to_string());
+    }
+
+    let raw_slug = format!("repo/{clean_source}/{}", clean_segments.join("/"));
+    let hash_hex = blake3::hash(format!("{source_name}\0{rel_path}").as_bytes())
+        .to_hex()
+        .to_string();
+    let short_hash = &hash_hex[..8];
+
+    let candidate = if needs_hash || raw_slug.len() > 160 {
+        let max_prefix = 160 - 1 - short_hash.len(); // 151 bytes
+        let mut prefix = raw_slug.as_str();
+        if prefix.len() > max_prefix {
+            prefix = &prefix[..max_prefix];
+        }
+        // Trim trailing slashes and dots so appending `-{short_hash}` yields a valid segment.
+        let prefix = prefix.trim_end_matches(['/', '.']);
+        let min_prefix = format!("repo/{clean_source}");
+        if prefix.len() <= min_prefix.len() {
+            format!("{min_prefix}/doc-{short_hash}")
+        } else if prefix.ends_with('/') {
+            format!("{prefix}doc-{short_hash}")
+        } else {
+            format!("{prefix}-{short_hash}")
+        }
+    } else {
+        raw_slug
+    };
+
+    normalize_slug(&candidate)
+        .unwrap_or_else(|_| format!("repo/{clean_source}/doc-{short_hash}"))
+}
+
+fn sanitize_slug_segment(raw: &str, fallback: &str, needs_hash: &mut bool) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let mut out = String::with_capacity(lower.len());
+    for c in lower.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+            out.push(c);
+        } else {
+            out.push('-');
+            *needs_hash = true;
+        }
+    }
+    if out.contains("..") {
+        while out.contains("..") {
+            out = out.replace("..", "-");
+        }
+        *needs_hash = true;
+    }
+    let trimmed = out.trim_matches('.');
+    if trimmed.len() != out.len() {
+        *needs_hash = true;
+    }
+    let mut clean = if trimmed.is_empty() {
+        *needs_hash = true;
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    if is_windows_reserved_name(&clean) {
+        *needs_hash = true;
+        clean = format!("f-{clean}");
+    }
+    clean
 }
 
 fn heading_level_num(level: HeadingLevel) -> usize {
@@ -469,7 +512,7 @@ fn byte_offset_to_line(line_starts: &[usize], offset: usize) -> i64 {
     }
 }
 
-fn is_likely_code_ref(token: &str) -> bool {
+pub(crate) fn is_likely_code_ref(token: &str) -> bool {
     if token.len() < 3 || token.len() > 120 {
         return false;
     }
@@ -482,9 +525,71 @@ fn is_likely_code_ref(token: &str) -> bool {
     {
         return false;
     }
+    if is_common_filename(token) {
+        return false;
+    }
     token.contains('_')
         || token.contains("::")
         || token.chars().any(|c| c.is_ascii_uppercase())
+}
+
+fn is_common_filename(token: &str) -> bool {
+    let Some((_, ext)) = token.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "md" | "markdown"
+            | "toml"
+            | "json"
+            | "jsonl"
+            | "yaml"
+            | "yml"
+            | "txt"
+            | "lock"
+            | "rs"
+            | "ts"
+            | "tsx"
+            | "mts"
+            | "cts"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "py"
+            | "pyi"
+            | "go"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "html"
+            | "css"
+            | "scss"
+            | "sql"
+            | "xml"
+            | "csv"
+            | "env"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "log"
+            | "db"
+            | "sqlite"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "svg"
+            | "gif"
+            | "pdf"
+            | "zip"
+            | "gz"
+            | "tar"
+            | "exe"
+            | "dll"
+            | "so"
+            | "dylib"
+            | "wasm"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1597,13 +1702,14 @@ impl<'a> ExtractCtx<'a> {
                         self.push_edge(caller, trait_leaf, qual, line, "implements");
                     }
                 }
-                if !type_name.is_empty() {
+                let pushed_container = !type_name.is_empty();
+                if pushed_container {
                     self.container_stack.push(type_name);
                 }
                 if let Some(body) = node.child_by_field_name("body") {
                     self.walk_children_rust(body, is_trait_impl);
                 }
-                if node.child_by_field_name("type").is_some() && !self.container_stack.is_empty() {
+                if pushed_container {
                     self.container_stack.pop();
                 }
                 return;
