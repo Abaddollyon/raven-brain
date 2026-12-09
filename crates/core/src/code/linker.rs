@@ -295,6 +295,7 @@ pub fn resolve_source_edges(
         }
     }
 
+    let new_edge_count = new_edges.len();
     let mut all_edges = new_edges;
 
     // Collect untouched affected files that need edge re-resolution.
@@ -411,19 +412,23 @@ type EdgeQualMap = HashMap<(i64, String, String), Option<String>>;
     }
 
     let mut caches = LinkerCaches::new(&imports_by_file);
-    let mut updates: Vec<(i64, Option<i64>, EdgeConfidence)> = Vec::with_capacity(all_edges.len());
+    let mut updates: Vec<(i64, Option<i64>, EdgeConfidence)> = Vec::new();
     let mut resolved_count = 0usize;
 
-    for edge in &all_edges {
+    for (idx, edge) in all_edges.iter().enumerate() {
         let (target_id, confidence) = resolve_one_edge(edge, &index, &mut caches, root_path);
         if target_id.is_some() {
             resolved_count += 1;
+            updates.push((edge.edge_id, target_id, confidence));
+        } else if idx >= new_edge_count {
+            // Brand-new edges were already inserted as `(NULL, 'name_match')`; only
+            // previously existing edges from untouched files need resetting to unresolved.
+            updates.push((edge.edge_id, None, confidence));
         }
-        updates.push((edge.edge_id, target_id, confidence));
     }
 
-    // Batch update SQLite inside short write transactions.
-    for batch in updates.chunks(2000) {
+    // Batch update SQLite inside bounded write transactions.
+    for batch in updates.chunks(25_000) {
         db.with_write_tx(|tx| {
             let mut stmt = tx.prepare_cached(
                 "UPDATE symbol_edges SET callee_symbol_id = ?1, confidence = ?2 WHERE id = ?3",
