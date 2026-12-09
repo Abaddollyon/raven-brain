@@ -2,8 +2,10 @@ use crate::code::extract::{ExtractedImport, extract_code_file};
 use crate::code::lang::{Lang, normalize_rel_path};
 use crate::db::Db;
 use crate::error::Result;
+use crate::text::join_rel_path;
 use crate::types::EdgeConfidence;
-use rusqlite::params;
+use rayon::prelude::*;
+use rusqlite::{params, params_from_iter, types::Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -19,10 +21,9 @@ pub struct PendingEdgeMeta {
     pub line: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct SymInfo {
     id: i64,
-    file_id: i64,
     name: String,
     qualified_name: String,
     kind: String,
@@ -34,9 +35,17 @@ struct RepoSymbolIndex {
     file_lang: HashMap<i64, String>,
     file_id_by_rel: HashMap<String, i64>,
     files_by_dir: HashMap<String, Vec<i64>>,
-    symbols_by_file: HashMap<i64, Vec<SymInfo>>,
-    sym_by_id: HashMap<i64, SymInfo>,
-    exported_by_name: HashMap<String, Vec<SymInfo>>,
+    /// O(1) suffix lookup for Rust workspace/crate imports (`<crate>/src/<subpath>.rs` or `mod.rs`).
+    rust_src_suffix: HashMap<String, Vec<i64>>,
+    /// O(1) suffix lookup for Python absolute imports (`*/<pkg/mod>.py` or `__init__.py`).
+    py_suffix: HashMap<String, Vec<i64>>,
+    /// O(1) basename lookup for Bash `source` scripts (`lib.sh`).
+    files_by_basename: HashMap<String, Vec<i64>>,
+    /// Single arena of symbols indexed by `usize` (zero duplicate SymInfo clones).
+    symbols: Vec<SymInfo>,
+    symbols_by_file: HashMap<i64, Vec<usize>>,
+    sym_idx_by_id: HashMap<i64, usize>,
+    exported_by_name: HashMap<String, Vec<usize>>,
 }
 
 impl RepoSymbolIndex {
@@ -45,6 +54,9 @@ impl RepoSymbolIndex {
         let mut file_lang = HashMap::new();
         let mut file_id_by_rel = HashMap::new();
         let mut files_by_dir: HashMap<String, Vec<i64>> = HashMap::new();
+        let mut rust_src_suffix: HashMap<String, Vec<i64>> = HashMap::new();
+        let mut py_suffix: HashMap<String, Vec<i64>> = HashMap::new();
+        let mut files_by_basename: HashMap<String, Vec<i64>> = HashMap::new();
 
         {
             let mut stmt =
@@ -61,15 +73,36 @@ impl RepoSymbolIndex {
                 let norm = normalize_rel_path(&rel);
                 let dir = parent_dir(&norm);
                 files_by_dir.entry(dir).or_default().push(fid);
+
+                if let Some(base) = norm.rsplit('/').next()
+                    && !base.is_empty()
+                {
+                    files_by_basename
+                        .entry(base.to_string())
+                        .or_default()
+                        .push(fid);
+                }
+
+                if lang == "rust"
+                    && let Some(sub) = extract_rust_src_subpath(&norm)
+                {
+                    rust_src_suffix.entry(sub).or_default().push(fid);
+                }
+
+                if lang == "python" {
+                    index_python_suffixes(&norm, fid, &mut py_suffix);
+                }
+
                 file_id_by_rel.insert(norm.clone(), fid);
                 file_rel.insert(fid, norm);
                 file_lang.insert(fid, lang);
             }
         }
 
-        let mut symbols_by_file: HashMap<i64, Vec<SymInfo>> = HashMap::new();
-        let mut sym_by_id: HashMap<i64, SymInfo> = HashMap::new();
-        let mut exported_by_name: HashMap<String, Vec<SymInfo>> = HashMap::new();
+        let mut symbols: Vec<SymInfo> = Vec::new();
+        let mut symbols_by_file: HashMap<i64, Vec<usize>> = HashMap::new();
+        let mut sym_idx_by_id: HashMap<i64, usize> = HashMap::new();
+        let mut exported_by_name: HashMap<String, Vec<usize>> = HashMap::new();
 
         {
             let mut stmt = conn.prepare(
@@ -77,28 +110,30 @@ impl RepoSymbolIndex {
                  FROM symbols WHERE source_id = ?1",
             )?;
             let rows = stmt.query_map(params![source_id], |row| {
-                Ok(SymInfo {
-                    id: row.get(0)?,
-                    file_id: row.get(1)?,
-                    name: row.get(2)?,
-                    qualified_name: row.get(3)?,
-                    kind: row.get(4)?,
-                    is_exported: row.get::<_, i64>(5)? != 0,
-                })
+                Ok((
+                    row.get::<_, i64>(1)?,
+                    SymInfo {
+                        id: row.get(0)?,
+                        name: row.get(2)?,
+                        qualified_name: row.get(3)?,
+                        kind: row.get(4)?,
+                        is_exported: row.get::<_, i64>(5)? != 0,
+                    },
+                ))
             })?;
             for r in rows {
-                let sym = r?;
-                if sym.is_exported {
-                    exported_by_name
-                        .entry(sym.name.clone())
-                        .or_default()
-                        .push(sym.clone());
+                let (file_id, sym) = r?;
+                let idx = symbols.len();
+                let sym_id = sym.id;
+                let is_exported = sym.is_exported;
+                let sym_name = sym.name.clone();
+                symbols.push(sym);
+
+                if is_exported {
+                    exported_by_name.entry(sym_name).or_default().push(idx);
                 }
-                symbols_by_file
-                    .entry(sym.file_id)
-                    .or_default()
-                    .push(sym.clone());
-                sym_by_id.insert(sym.id, sym);
+                symbols_by_file.entry(file_id).or_default().push(idx);
+                sym_idx_by_id.insert(sym_id, idx);
             }
         }
 
@@ -107,15 +142,20 @@ impl RepoSymbolIndex {
             file_lang,
             file_id_by_rel,
             files_by_dir,
+            rust_src_suffix,
+            py_suffix,
+            files_by_basename,
+            symbols,
             symbols_by_file,
-            sym_by_id,
+            sym_idx_by_id,
             exported_by_name,
         })
     }
 
     fn caller_container(&self, caller_symbol_id: Option<i64>) -> Option<String> {
         let cid = caller_symbol_id?;
-        let sym = self.sym_by_id.get(&cid)?;
+        let idx = *self.sym_idx_by_id.get(&cid)?;
+        let sym = &self.symbols[idx];
         // qualified_name is `rel_path::Container::method` or `rel_path::fn`
         let parts: Vec<&str> = sym.qualified_name.split("::").collect();
         if parts.len() >= 3 {
@@ -128,6 +168,82 @@ impl RepoSymbolIndex {
         } else {
             None
         }
+    }
+}
+
+struct LinkerCaches<'a> {
+    imports_by_file: &'a HashMap<i64, Vec<ExtractedImport>>,
+    lazy_reexports: HashMap<i64, Vec<ExtractedImport>>,
+    import_targets: HashMap<(i64, String), Vec<i64>>,
+}
+
+impl<'a> LinkerCaches<'a> {
+    fn new(imports_by_file: &'a HashMap<i64, Vec<ExtractedImport>>) -> Self {
+        Self {
+            imports_by_file,
+            lazy_reexports: HashMap::new(),
+            import_targets: HashMap::new(),
+        }
+    }
+
+    fn file_imports(&self, file_id: i64) -> &[ExtractedImport] {
+        self.imports_by_file
+            .get(&file_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn resolve_targets(
+        &mut self,
+        file_id: i64,
+        importer_rel: &str,
+        importer_lang: &str,
+        spec: &str,
+        index: &RepoSymbolIndex,
+    ) -> Vec<i64> {
+        let key = (file_id, spec.to_string());
+        if let Some(cached) = self.import_targets.get(&key) {
+            return cached.clone();
+        }
+        let targets = resolve_import_target_files(importer_rel, importer_lang, spec, index);
+        self.import_targets.insert(key, targets.clone());
+        targets
+    }
+
+    fn load_reexports_for(
+        &mut self,
+        file_id: i64,
+        index: &RepoSymbolIndex,
+        root_path: &Path,
+    ) -> Vec<ExtractedImport> {
+        if let Some(existing) = self.imports_by_file.get(&file_id) {
+            return existing.iter().filter(|i| i.is_reexport).cloned().collect();
+        }
+        if let Some(cached) = self.lazy_reexports.get(&file_id) {
+            return cached.clone();
+        }
+        let reexports = match (
+            index.file_rel.get(&file_id),
+            index
+                .file_lang
+                .get(&file_id)
+                .and_then(|l| Lang::from_str_name(l)),
+        ) {
+            (Some(rel_path), Some(lang)) => {
+                let abs = join_rel_path(root_path, rel_path);
+                match fs::read_to_string(&abs) {
+                    Ok(content) => extract_code_file(rel_path, lang, &content, String::new(), 0, 0)
+                        .imports
+                        .into_iter()
+                        .filter(|i| i.is_reexport)
+                        .collect(),
+                    Err(_) => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
+        self.lazy_reexports.insert(file_id, reexports.clone());
+        reexports
     }
 }
 
@@ -146,72 +262,66 @@ pub fn resolve_source_edges(
     new_edges: Vec<PendingEdgeMeta>,
     mut imports_by_file: HashMap<i64, Vec<ExtractedImport>>,
     mut affected_file_ids: HashSet<i64>,
-    newly_added_symbol_names: &HashSet<String>,
+    changed_symbol_names: &HashSet<String>,
 ) -> Result<usize> {
     let conn = db.connect()?;
     let index = RepoSymbolIndex::load(&conn, source_id)?;
 
     let new_edge_files: HashSet<i64> = new_edges.iter().map(|e| e.file_id).collect();
 
-    // Also pick up any previously-unresolved files referencing one of the newly added symbol names.
-    if !newly_added_symbol_names.is_empty() {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT file_id, callee_name FROM symbol_edges
-             WHERE source_id = ?1 AND callee_symbol_id IS NULL",
-        )?;
-        let rows = stmt.query_map(params![source_id], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for r in rows {
-            let (fid, callee) = r?;
-            if newly_added_symbol_names.contains(&callee) && !new_edge_files.contains(&fid) {
-                affected_file_ids.insert(fid);
+    // Use `idx_edges_callee_name(source_id, callee_name)` to find ONLY untouched files
+    // whose unresolved edges reference one of the actually-changed symbol names.
+    if !changed_symbol_names.is_empty() {
+        let names_vec: Vec<&String> = changed_symbol_names.iter().collect();
+        for chunk in names_vec.chunks(400) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT DISTINCT file_id FROM symbol_edges
+                 WHERE source_id = ? AND callee_symbol_id IS NULL AND callee_name IN ({placeholders})"
+            );
+            let mut vals = Vec::with_capacity(chunk.len() + 1);
+            vals.push(Value::Integer(source_id));
+            for n in chunk {
+                vals.push(Value::Text((*n).clone()));
+            }
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(vals), |row| row.get::<_, i64>(0))?;
+            for r in rows {
+                let fid = r?;
+                if !new_edge_files.contains(&fid) {
+                    affected_file_ids.insert(fid);
+                }
             }
         }
     }
 
     let mut all_edges = new_edges;
 
-    // For affected untouched files, reload their edges from SQLite and recover imports/qualifiers from disk.
-    let extra_files: Vec<i64> = affected_file_ids
+    // Collect untouched affected files that need edge re-resolution.
+    let extra_files: Vec<(i64, String, Option<Lang>)> = affected_file_ids
         .into_iter()
-        .filter(|fid| !new_edge_files.contains(fid) && index.file_rel.contains_key(fid))
+        .filter(|fid| !new_edge_files.contains(fid))
+        .filter_map(|fid| {
+            let rel = index.file_rel.get(&fid)?.clone();
+            let lang = index
+                .file_lang
+                .get(&fid)
+                .and_then(|l| Lang::from_str_name(l));
+            Some((fid, rel, lang))
+        })
         .collect();
 
+type DbEdgeRow = (i64, Option<i64>, String, String, i64);
+type EdgeQualMap = HashMap<(i64, String, String), Option<String>>;
+
+    // Load DB edges for affected untouched files, then release DB connection BEFORE parallel parsing.
+    let mut extra_db_edges: Vec<(i64, Vec<DbEdgeRow>)> = Vec::new();
     if !extra_files.is_empty() {
         let mut edge_stmt = conn.prepare(
             "SELECT id, caller_symbol_id, callee_name, kind, line
              FROM symbol_edges WHERE file_id = ?1",
         )?;
-        for fid in extra_files {
-            let Some(rel_path) = index.file_rel.get(&fid) else {
-                continue;
-            };
-            let lang = index
-                .file_lang
-                .get(&fid)
-                .and_then(|l| Lang::from_str_name(l));
-
-            let mut qual_lookup: HashMap<(i64, String, String), Option<String>> = HashMap::new();
-            if let Some(code_lang) = lang {
-                let abs = root_path.join(rel_path);
-                if let Ok(content) = fs::read_to_string(&abs) {
-                    let extracted =
-                        extract_code_file(rel_path, code_lang, &content, String::new(), 0, 0);
-                    imports_by_file.insert(fid, extracted.imports);
-                    for ex_edge in extracted.edges {
-                        qual_lookup.insert(
-                            (
-                                ex_edge.line,
-                                ex_edge.callee_name,
-                                ex_edge.kind.to_string(),
-                            ),
-                            ex_edge.qualifier,
-                        );
-                    }
-                }
-            }
-
+        for &(fid, _, _) in &extra_files {
             let rows = edge_stmt.query_map(params![fid], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
@@ -221,10 +331,66 @@ pub fn resolve_source_edges(
                     row.get::<_, i64>(4)?,
                 ))
             })?;
+            let mut list = Vec::new();
             for r in rows {
-                let (edge_id, caller_symbol_id, callee_name, kind, line) = r?;
-                let qualifier = qual_lookup
-                    .get(&(line, callee_name.clone(), kind.clone()))
+                list.push(r?);
+            }
+            extra_db_edges.push((fid, list));
+        }
+    }
+
+    drop(conn);
+
+    // Parallelize untouched-file re-parsing with `rayon` (zero SQLite lock held!).
+    if !extra_files.is_empty() {
+        let reparsed: Vec<(i64, Vec<ExtractedImport>, EdgeQualMap)> =
+            extra_files
+                .into_par_iter()
+                .map(|(fid, rel_path, lang)| {
+                    let mut qual_lookup: EdgeQualMap = HashMap::new();
+                    let mut imps = Vec::new();
+                    if let Some(code_lang) = lang {
+                        let abs = join_rel_path(root_path, &rel_path);
+                        if let Ok(content) = fs::read_to_string(&abs) {
+                            let extracted = extract_code_file(
+                                &rel_path,
+                                code_lang,
+                                &content,
+                                String::new(),
+                                0,
+                                0,
+                            );
+                            imps = extracted.imports;
+                            for ex_edge in extracted.edges {
+                                qual_lookup.insert(
+                                    (
+                                        ex_edge.line,
+                                        ex_edge.callee_name,
+                                        ex_edge.kind.to_string(),
+                                    ),
+                                    ex_edge.qualifier,
+                                );
+                            }
+                        }
+                    }
+                    (fid, imps, qual_lookup)
+                })
+                .collect();
+
+        let mut qual_by_file: HashMap<i64, EdgeQualMap> =
+            HashMap::with_capacity(reparsed.len());
+        for (fid, imps, ql) in reparsed {
+            if !imps.is_empty() {
+                imports_by_file.insert(fid, imps);
+            }
+            qual_by_file.insert(fid, ql);
+        }
+
+        for (fid, db_edges) in extra_db_edges {
+            let ql = qual_by_file.get(&fid);
+            for (edge_id, caller_symbol_id, callee_name, kind, line) in db_edges {
+                let qualifier = ql
+                    .and_then(|m| m.get(&(line, callee_name.clone(), kind.clone())))
                     .cloned()
                     .flatten();
                 all_edges.push(PendingEdgeMeta {
@@ -240,22 +406,16 @@ pub fn resolve_source_edges(
         }
     }
 
-    drop(conn);
-
     if all_edges.is_empty() {
         return Ok(0);
     }
 
+    let mut caches = LinkerCaches::new(&imports_by_file);
     let mut updates: Vec<(i64, Option<i64>, EdgeConfidence)> = Vec::with_capacity(all_edges.len());
     let mut resolved_count = 0usize;
 
     for edge in &all_edges {
-        let (target_id, confidence) = resolve_one_edge(
-            edge,
-            &index,
-            &mut imports_by_file,
-            root_path,
-        );
+        let (target_id, confidence) = resolve_one_edge(edge, &index, &mut caches, root_path);
         if target_id.is_some() {
             resolved_count += 1;
         }
@@ -281,10 +441,10 @@ pub fn resolve_source_edges(
 fn resolve_one_edge(
     edge: &PendingEdgeMeta,
     index: &RepoSymbolIndex,
-    imports_by_file: &mut HashMap<i64, Vec<ExtractedImport>>,
+    caches: &mut LinkerCaches<'_>,
     root_path: &Path,
 ) -> (Option<i64>, EdgeConfidence) {
-    let Some(importer_rel) = index.file_rel.get(&edge.file_id).cloned() else {
+    let Some(importer_rel) = index.file_rel.get(&edge.file_id).map(String::as_str) else {
         return (None, EdgeConfidence::NameMatch);
     };
     let importer_lang = index
@@ -292,39 +452,44 @@ fn resolve_one_edge(
         .get(&edge.file_id)
         .map(String::as_str)
         .unwrap_or("");
-    let file_imports: Vec<ExtractedImport> = imports_by_file
-        .get(&edge.file_id)
-        .cloned()
-        .unwrap_or_default();
 
     // Special case: `import` edge itself
     if edge.kind == "import" {
         if let Some(ref spec) = edge.qualifier {
-            let targets = resolve_import_target_files(&importer_rel, importer_lang, spec, index);
-            if let Some(sym_id) =
-                find_symbol_in_files(&targets, &edge.callee_name, None, index, imports_by_file, root_path, 0)
-            {
+            let targets =
+                caches.resolve_targets(edge.file_id, importer_rel, importer_lang, spec, index);
+            if let Some(sym_id) = find_symbol_in_files(
+                &targets,
+                &edge.callee_name,
+                None,
+                index,
+                caches,
+                root_path,
+                0,
+            ) {
                 return (Some(sym_id), EdgeConfidence::Import);
             }
-            // Check default/module import pointing to a single exported symbol or `mod`
-            if let Some(imp) = file_imports
+            // Borrow `imports_by_file` slice without cloning the Vec!
+            let matching_imp = caches
+                .file_imports(edge.file_id)
                 .iter()
                 .find(|i| i.module_spec == *spec && i.line == edge.line)
-            {
-                if let Some(ref orig) = imp.imported_name
+                .map(|i| (i.imported_name.clone(), i.is_default));
+            if let Some((imported_name, is_default)) = matching_imp {
+                if let Some(ref orig) = imported_name
                     && let Some(sym_id) = find_symbol_in_files(
                         &targets,
                         orig,
                         None,
                         index,
-                        imports_by_file,
+                        caches,
                         root_path,
                         0,
                     )
                 {
                     return (Some(sym_id), EdgeConfidence::Import);
                 }
-                if imp.is_default
+                if is_default
                     && let Some(sym_id) = find_default_export_in_files(&targets, index)
                 {
                     return (Some(sym_id), EdgeConfidence::Import);
@@ -366,18 +531,15 @@ fn resolve_one_edge(
                 ) {
                     return (Some(sym_id), EdgeConfidence::Exact);
                 }
-            } else {
-                // Check same-file explicit container match (e.g. `AuthService::new`, `inner::helper`, Go receiver type)
-                if let Some(sym_id) = find_in_same_file_container(
-                    edge.file_id,
-                    q,
-                    &edge.callee_name,
-                    edge.caller_symbol_id,
-                    forbid_self,
-                    index,
-                ) {
-                    return (Some(sym_id), EdgeConfidence::Exact);
-                }
+            } else if let Some(sym_id) = find_in_same_file_container(
+                edge.file_id,
+                q,
+                &edge.callee_name,
+                edge.caller_symbol_id,
+                forbid_self,
+                index,
+            ) {
+                return (Some(sym_id), EdgeConfidence::Exact);
             }
         }
     }
@@ -385,60 +547,55 @@ fn resolve_one_edge(
     // -----------------------------------------------------------------------
     // Priority 2: Explicit import path / alias resolution (`import`)
     // -----------------------------------------------------------------------
-    if let Some(sym_id) = resolve_via_imports(
-        edge,
-        &importer_rel,
-        importer_lang,
-        &file_imports,
-        index,
-        imports_by_file,
-        root_path,
-    ) {
+    if let Some(sym_id) =
+        resolve_via_imports(edge, importer_rel, importer_lang, index, caches, root_path)
+    {
         return (Some(sym_id), EdgeConfidence::Import);
     }
 
     // Go same-package sibling `.go` files share package scope without explicit import
-    if importer_lang == "go"
-        && (edge.qualifier.is_none()
-            || !file_imports
+    if importer_lang == "go" {
+        let qual_is_imported = edge.qualifier.as_deref().is_some_and(|q| {
+            caches
+                .file_imports(edge.file_id)
                 .iter()
-                .any(|i| i.local_name.as_deref() == edge.qualifier.as_deref()))
-    {
-        let dir = parent_dir(&importer_rel);
-        if let Some(siblings) = index.files_by_dir.get(&dir) {
-            let sibling_go: Vec<i64> = siblings
-                .iter()
-                .copied()
-                .filter(|&fid| {
-                    fid != edge.file_id
-                        && index
-                            .file_lang
-                            .get(&fid)
-                            .is_some_and(|l| l == "go")
-                })
-                .collect();
-            if !sibling_go.is_empty()
-                && let Some(sym_id) = find_symbol_in_files(
-                    &sibling_go,
-                    &edge.callee_name,
-                    edge.qualifier.as_deref(),
-                    index,
-                    imports_by_file,
-                    root_path,
-                    0,
-                )
-            {
-                return (Some(sym_id), EdgeConfidence::Import);
+                .any(|i| i.local_name.as_deref() == Some(q))
+        });
+        if !qual_is_imported {
+            let dir = parent_dir(importer_rel);
+            if let Some(siblings) = index.files_by_dir.get(&dir) {
+                let sibling_go: Vec<i64> = siblings
+                    .iter()
+                    .copied()
+                    .filter(|&fid| {
+                        fid != edge.file_id
+                            && index.file_lang.get(&fid).is_some_and(|l| l == "go")
+                    })
+                    .collect();
+                if !sibling_go.is_empty()
+                    && let Some(sym_id) = find_symbol_in_files(
+                        &sibling_go,
+                        &edge.callee_name,
+                        edge.qualifier.as_deref(),
+                        index,
+                        caches,
+                        root_path,
+                        0,
+                    )
+                {
+                    return (Some(sym_id), EdgeConfidence::Import);
+                }
             }
         }
     }
 
-    // Secondary same-file fallback for instance member calls (e.g. `svc.verify()` on local var in same file)
+    // Secondary same-file fallback for instance member calls (e.g. `svc.verify()` on local var)
     if let Some(q) = edge.qualifier.as_deref()
         && !matches!(q, "this" | "self" | "Self")
         && !q.starts_with("crate::")
         && !q.starts_with("super::")
-        && !file_imports
+        && !caches
+            .file_imports(edge.file_id)
             .iter()
             .any(|i| i.local_name.as_deref() == Some(q))
         && let Some(sym_id) = find_in_same_file(
@@ -459,7 +616,7 @@ fn resolve_one_edge(
     if let Some(cands) = index.exported_by_name.get(&edge.callee_name)
         && cands.len() == 1
     {
-        let cand = &cands[0];
+        let cand = &index.symbols[cands[0]];
         if !(forbid_self && Some(cand.id) == edge.caller_symbol_id) {
             return (Some(cand.id), EdgeConfidence::UniqueExport);
         }
@@ -479,9 +636,10 @@ fn find_in_same_file(
     forbid_self: bool,
     index: &RepoSymbolIndex,
 ) -> Option<i64> {
-    let syms = index.symbols_by_file.get(&file_id)?;
-    let matches: Vec<&SymInfo> = syms
+    let sym_indices = index.symbols_by_file.get(&file_id)?;
+    let matches: Vec<&SymInfo> = sym_indices
         .iter()
+        .map(|&idx| &index.symbols[idx])
         .filter(|s| s.name == callee_name && !(forbid_self && Some(s.id) == caller_symbol_id))
         .collect();
     if matches.is_empty() {
@@ -511,10 +669,12 @@ fn find_in_same_file_container(
     forbid_self: bool,
     index: &RepoSymbolIndex,
 ) -> Option<i64> {
-    let syms = index.symbols_by_file.get(&file_id)?;
-    let q_leaf = qualifier.rsplit([ '.', ':' ]).next().unwrap_or(qualifier);
+    let sym_indices = index.symbols_by_file.get(&file_id)?;
+    let q_leaf = qualifier.rsplit(['.', ':']).next().unwrap_or(qualifier);
     let suffix = format!("::{q_leaf}::{callee_name}");
-    syms.iter()
+    sym_indices
+        .iter()
+        .map(|&idx| &index.symbols[idx])
         .find(|s| {
             s.name == callee_name
                 && s.qualified_name.ends_with(&suffix)
@@ -527,17 +687,23 @@ fn resolve_via_imports(
     edge: &PendingEdgeMeta,
     importer_rel: &str,
     importer_lang: &str,
-    file_imports: &[ExtractedImport],
     index: &RepoSymbolIndex,
-    imports_by_file: &mut HashMap<i64, Vec<ExtractedImport>>,
+    caches: &mut LinkerCaches<'_>,
     root_path: &Path,
 ) -> Option<i64> {
+    let file_imports: &[ExtractedImport] = caches
+        .imports_by_file
+        .get(&edge.file_id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
     match edge.qualifier.as_deref() {
         None => {
             // 2a) Direct named import or alias: `import { verifyToken as vt } from './auth'; vt()`
             for imp in file_imports {
                 if imp.local_name.as_deref() == Some(edge.callee_name.as_str()) {
-                    let targets = resolve_import_target_files(
+                    let targets = caches.resolve_targets(
+                        edge.file_id,
                         importer_rel,
                         importer_lang,
                         &imp.module_spec,
@@ -549,7 +715,7 @@ fn resolve_via_imports(
                             orig,
                             None,
                             index,
-                            imports_by_file,
+                            caches,
                             root_path,
                             0,
                         ) {
@@ -561,7 +727,7 @@ fn resolve_via_imports(
                             &edge.callee_name,
                             None,
                             index,
-                            imports_by_file,
+                            caches,
                             root_path,
                             0,
                         )
@@ -574,7 +740,8 @@ fn resolve_via_imports(
             // 2b) Wildcard imports (`use crate::auth::*`, `from .auth import *`, `source ./lib.sh`)
             for imp in file_imports {
                 if imp.is_wildcard {
-                    let targets = resolve_import_target_files(
+                    let targets = caches.resolve_targets(
+                        edge.file_id,
                         importer_rel,
                         importer_lang,
                         &imp.module_spec,
@@ -585,7 +752,7 @@ fn resolve_via_imports(
                         &edge.callee_name,
                         None,
                         index,
-                        imports_by_file,
+                        caches,
                         root_path,
                         0,
                     ) {
@@ -605,28 +772,38 @@ fn resolve_via_imports(
                     || q == "super"
                     || q == "self")
             {
-                let targets = resolve_import_target_files(importer_rel, importer_lang, q, index);
+                let targets = caches.resolve_targets(
+                    edge.file_id,
+                    importer_rel,
+                    importer_lang,
+                    q,
+                    index,
+                );
                 if let Some(id) = find_symbol_in_files(
                     &targets,
                     &edge.callee_name,
                     None,
                     index,
-                    imports_by_file,
+                    caches,
                     root_path,
                     0,
                 ) {
                     return Some(id);
                 }
-                // `crate::auth::AuthService::new()` -> module `crate::auth`, container `AuthService`, method `new`
                 if let Some((mod_part, container)) = q.rsplit_once("::") {
-                    let mod_targets =
-                        resolve_import_target_files(importer_rel, importer_lang, mod_part, index);
+                    let mod_targets = caches.resolve_targets(
+                        edge.file_id,
+                        importer_rel,
+                        importer_lang,
+                        mod_part,
+                        index,
+                    );
                     if let Some(id) = find_symbol_in_files(
                         &mod_targets,
                         &edge.callee_name,
                         Some(container),
                         index,
-                        imports_by_file,
+                        caches,
                         root_path,
                         0,
                     ) {
@@ -647,9 +824,9 @@ fn resolve_via_imports(
                     continue;
                 }
 
-                // Case 1: Imported symbol is a class/struct/type (e.g. `AuthService::new()`, `TokenStore.save()`)
                 if let Some(ref orig_container) = imp.imported_name {
-                    let targets = resolve_import_target_files(
+                    let targets = caches.resolve_targets(
+                        edge.file_id,
                         importer_rel,
                         importer_lang,
                         &imp.module_spec,
@@ -660,14 +837,13 @@ fn resolve_via_imports(
                         &edge.callee_name,
                         Some(orig_container),
                         index,
-                        imports_by_file,
+                        caches,
                         root_path,
                         0,
                     ) {
                         return Some(id);
                     }
-                    // Case 2: Rust/Python submodule import `use crate::auth::token; token::verify()`
-                    // or `from pkg import auth; auth.verify()`
+                    // Rust/Python submodule import `use crate::auth::token; token::verify()`
                     let sub_spec = if importer_lang == "rust" {
                         format!("{}::{}", imp.module_spec, orig_container)
                     } else if importer_lang == "python" {
@@ -681,28 +857,32 @@ fn resolve_via_imports(
                     } else {
                         format!("{}/{}", imp.module_spec, orig_container)
                     };
-                    let sub_targets =
-                        resolve_import_target_files(importer_rel, importer_lang, &sub_spec, index);
+                    let sub_targets = caches.resolve_targets(
+                        edge.file_id,
+                        importer_rel,
+                        importer_lang,
+                        &sub_spec,
+                        index,
+                    );
                     if let Some(id) = find_symbol_in_files(
                         &sub_targets,
                         &edge.callee_name,
                         None,
                         index,
-                        imports_by_file,
+                        caches,
                         root_path,
                         0,
                     ) {
                         return Some(id);
                     }
                 } else {
-                    // Module / namespace / Go package / default class import
-                    // Handle multi-segment qualifier like `auth::AuthService::new` where `auth` is imported module
                     let extra_container = if q != q_first && q_last != q_first {
                         Some(q_last)
                     } else {
                         None
                     };
-                    let targets = resolve_import_target_files(
+                    let targets = caches.resolve_targets(
+                        edge.file_id,
                         importer_rel,
                         importer_lang,
                         &imp.module_spec,
@@ -713,7 +893,7 @@ fn resolve_via_imports(
                         &edge.callee_name,
                         extra_container,
                         index,
-                        imports_by_file,
+                        caches,
                         root_path,
                         0,
                     ) {
@@ -722,12 +902,12 @@ fn resolve_via_imports(
                 }
             }
 
-            // 2d) Member call on instance of an imported class/struct/module (e.g. `this.store.save()`, `svc.verify()`):
-            // Check methods on explicitly imported types or files if unique across this file's imports.
+            // 2d) Member call on instance of an imported class/struct/module
             let mut imported_method_hits: Vec<i64> = Vec::new();
             let mut seen_ids: HashSet<i64> = HashSet::new();
             for imp in file_imports {
-                let targets = resolve_import_target_files(
+                let targets = caches.resolve_targets(
+                    edge.file_id,
                     importer_rel,
                     importer_lang,
                     &imp.module_spec,
@@ -739,7 +919,7 @@ fn resolve_via_imports(
                         &edge.callee_name,
                         Some(orig_container),
                         index,
-                        imports_by_file,
+                        caches,
                         root_path,
                         0,
                     ) && seen_ids.insert(id)
@@ -752,7 +932,7 @@ fn resolve_via_imports(
                         &edge.callee_name,
                         None,
                         index,
-                        imports_by_file,
+                        caches,
                         root_path,
                         0,
                     )
@@ -775,7 +955,7 @@ fn find_symbol_in_files(
     sym_name: &str,
     container: Option<&str>,
     index: &RepoSymbolIndex,
-    imports_by_file: &mut HashMap<i64, Vec<ExtractedImport>>,
+    caches: &mut LinkerCaches<'_>,
     root_path: &Path,
     reexport_depth: usize,
 ) -> Option<i64> {
@@ -786,8 +966,9 @@ fn find_symbol_in_files(
     // 1) Direct symbol match in target files (prefer container match, then exported, then top-level)
     let mut best: Option<(u8, i64)> = None;
     for &fid in target_files {
-        if let Some(syms) = index.symbols_by_file.get(&fid) {
-            for s in syms {
+        if let Some(sym_indices) = index.symbols_by_file.get(&fid) {
+            for &idx in sym_indices {
+                let s = &index.symbols[idx];
                 if s.name != sym_name {
                     continue;
                 }
@@ -816,24 +997,20 @@ fn find_symbol_in_files(
         return Some(id);
     }
 
-    // 2) Follow barrel re-exports up to depth 2 (e.g. `index.ts` -> `export { foo } from './auth'`, `pub use auth::foo;`)
+    // 2) Follow barrel re-exports up to depth 2
     if reexport_depth >= 2 {
         return None;
     }
     for &fid in target_files {
-        let reexports = get_or_load_file_imports(fid, index, imports_by_file, root_path);
-        let Some(t_rel) = index.file_rel.get(&fid).cloned() else {
+        let reexports = caches.load_reexports_for(fid, index, root_path);
+        if reexports.is_empty() {
+            continue;
+        }
+        let Some(t_rel) = index.file_rel.get(&fid).map(String::as_str) else {
             continue;
         };
-        let t_lang = index
-            .file_lang
-            .get(&fid)
-            .map(String::as_str)
-            .unwrap_or("");
+        let t_lang = index.file_lang.get(&fid).map(String::as_str).unwrap_or("");
         for imp in reexports {
-            if !imp.is_reexport {
-                continue;
-            }
             let matches_reexport = imp.is_wildcard
                 || imp.local_name.as_deref() == Some(sym_name)
                 || imp.imported_name.as_deref() == Some(sym_name);
@@ -845,13 +1022,13 @@ fn find_symbol_in_files(
             } else {
                 sym_name
             };
-            let next_targets = resolve_import_target_files(&t_rel, t_lang, &imp.module_spec, index);
+            let next_targets = caches.resolve_targets(fid, t_rel, t_lang, &imp.module_spec, index);
             if let Some(id) = find_symbol_in_files(
                 &next_targets,
                 next_name,
                 container,
                 index,
-                imports_by_file,
+                caches,
                 root_path,
                 reexport_depth + 1,
             ) {
@@ -865,9 +1042,10 @@ fn find_symbol_in_files(
 
 fn find_default_export_in_files(target_files: &[i64], index: &RepoSymbolIndex) -> Option<i64> {
     for &fid in target_files {
-        if let Some(syms) = index.symbols_by_file.get(&fid) {
-            let exported: Vec<&SymInfo> = syms
+        if let Some(sym_indices) = index.symbols_by_file.get(&fid) {
+            let exported: Vec<&SymInfo> = sym_indices
                 .iter()
+                .map(|&idx| &index.symbols[idx])
                 .filter(|s| s.is_exported && s.qualified_name.matches("::").count() == 1)
                 .collect();
             if exported.len() == 1 {
@@ -884,35 +1062,8 @@ fn find_default_export_in_files(target_files: &[i64], index: &RepoSymbolIndex) -
     None
 }
 
-fn get_or_load_file_imports(
-    file_id: i64,
-    index: &RepoSymbolIndex,
-    imports_by_file: &mut HashMap<i64, Vec<ExtractedImport>>,
-    root_path: &Path,
-) -> Vec<ExtractedImport> {
-    if let Some(existing) = imports_by_file.get(&file_id) {
-        return existing.clone();
-    }
-    let Some(rel_path) = index.file_rel.get(&file_id) else {
-        return Vec::new();
-    };
-    let Some(lang) = index
-        .file_lang
-        .get(&file_id)
-        .and_then(|l| Lang::from_str_name(l))
-    else {
-        return Vec::new();
-    };
-    let abs = root_path.join(rel_path);
-    let imports = match fs::read_to_string(&abs) {
-        Ok(content) => extract_code_file(rel_path, lang, &content, String::new(), 0, 0).imports,
-        Err(_) => Vec::new(),
-    };
-    imports_by_file.insert(file_id, imports.clone());
-    imports
-}
-
 /// Resolve an import module specifier to matching indexed `file_id`(s) in the same repository.
+/// Uses O(1) precomputed maps with zero linear scans over `file_id_by_rel`.
 fn resolve_import_target_files(
     importer_rel: &str,
     lang: &str,
@@ -928,7 +1079,7 @@ fn resolve_import_target_files(
     match lang {
         "typescript" | "tsx" | "javascript" => {
             let base = if spec.starts_with("./") || spec.starts_with("../") {
-                join_rel_path(&parent_dir(importer_rel), spec)
+                join_rel_segments(&parent_dir(importer_rel), spec)
             } else if let Some(rest) = spec.strip_prefix("@/").or_else(|| spec.strip_prefix("~/"))
             {
                 let c1 = format!("src/{rest}");
@@ -952,7 +1103,7 @@ fn resolve_import_target_files(
             resolve_go_package_files(spec, index, &mut out);
         }
         "bash" => {
-            let rel_joined = join_rel_path(&parent_dir(importer_rel), spec);
+            let rel_joined = join_rel_segments(&parent_dir(importer_rel), spec);
             if let Some(&fid) = index.file_id_by_rel.get(&rel_joined) {
                 out.push(fid);
                 return out;
@@ -962,15 +1113,11 @@ fn resolve_import_target_files(
                 out.push(fid);
                 return out;
             }
-            // Unique basename match fallback for sourced scripts (e.g. `$SCRIPT_DIR/lib.sh`)
+            // O(1) unique basename match fallback for sourced scripts (e.g. `$SCRIPT_DIR/lib.sh`)
             let file_name = direct.rsplit('/').next().unwrap_or(&direct);
-            let matches: Vec<i64> = index
-                .file_id_by_rel
-                .iter()
-                .filter(|(rel, _)| rel.rsplit('/').next() == Some(file_name))
-                .map(|(_, &fid)| fid)
-                .collect();
-            if matches.len() == 1 {
+            if let Some(matches) = index.files_by_basename.get(file_name)
+                && matches.len() == 1
+            {
                 out.push(matches[0]);
             }
         }
@@ -986,7 +1133,6 @@ fn probe_ts_js(base: &str, index: &RepoSymbolIndex, out: &mut Vec<i64>) {
         out.push(fid);
         return;
     }
-    // ESM TypeScript imports often end in `.js` / `.mjs` / `.cjs` while source is `.ts` / `.tsx`
     let stripped = base_norm
         .strip_suffix(".js")
         .or_else(|| base_norm.strip_suffix(".jsx"))
@@ -1056,8 +1202,6 @@ fn resolve_rust_module_files(
                 .unwrap_or("");
         }
         let mut cur_dir = rust_module_dir(importer_rel);
-        // For `foo/bar.rs`, `cur_dir` is `foo/bar` (submodule dir), so 1st `super` goes to `foo`.
-        // For `foo/mod.rs`, `cur_dir` is `foo`, so 1st `super` goes to parent of `foo`.
         for _ in 0..up_count {
             cur_dir = parent_dir(&cur_dir);
         }
@@ -1099,19 +1243,11 @@ fn resolve_rust_module_files(
     if !out.is_empty() {
         return;
     }
-    // Strip leading crate name (e.g. `my_crate::auth::token` -> `auth/token`)
+    // O(1) lookup stripping leading workspace crate name (`my_crate::auth::token` -> `auth/token`)
     if let Some((_, after_crate)) = spec.split_once("::") {
         let sub = after_crate.replace("::", "/");
-        let suffix_rs = format!("/src/{sub}.rs");
-        let suffix_mod = format!("/src/{sub}/mod.rs");
-        for (rel, &fid) in &index.file_id_by_rel {
-            if rel.ends_with(&suffix_rs)
-                || rel.ends_with(&suffix_mod)
-                || rel == &format!("src/{sub}.rs")
-                || rel == &format!("src/{sub}/mod.rs")
-            {
-                out.push(fid);
-            }
+        if let Some(fids) = index.rust_src_suffix.get(&sub) {
+            out.extend(fids.iter().copied());
         }
     }
 }
@@ -1127,6 +1263,21 @@ fn probe_rust_path(base: &str, index: &RepoSymbolIndex, out: &mut Vec<i64>) {
         {
             out.push(fid);
         }
+    }
+}
+
+fn extract_rust_src_subpath(rel_path: &str) -> Option<String> {
+    let after_src = if let Some(pos) = rel_path.rfind("/src/") {
+        &rel_path[pos + 5..]
+    } else {
+        rel_path.strip_prefix("src/")?
+    };
+    let no_ext = after_src.strip_suffix(".rs")?;
+    let mod_path = no_ext.strip_suffix("/mod").unwrap_or(no_ext);
+    if mod_path.is_empty() {
+        None
+    } else {
+        Some(mod_path.to_string())
     }
 }
 
@@ -1149,6 +1300,27 @@ fn rust_module_dir(rel_path: &str) -> String {
         stem.to_string()
     } else {
         parent_dir(&norm)
+    }
+}
+
+fn index_python_suffixes(rel_path: &str, fid: i64, py_suffix: &mut HashMap<String, Vec<i64>>) {
+    let Some(no_ext) = rel_path
+        .strip_suffix(".py")
+        .or_else(|| rel_path.strip_suffix(".pyi"))
+    else {
+        return;
+    };
+    let mod_path = no_ext.strip_suffix("/__init__").unwrap_or(no_ext);
+    if mod_path.is_empty() {
+        return;
+    }
+    // Index every proper suffix starting after `/` (matches `/{path}.py` or `/{path}/__init__.py`)
+    let mut rest = mod_path;
+    while let Some((_, tail)) = rest.split_once('/') {
+        if !tail.is_empty() {
+            py_suffix.entry(tail.to_string()).or_default().push(fid);
+        }
+        rest = tail;
     }
 }
 
@@ -1192,16 +1364,10 @@ fn resolve_python_module_files(
             return;
         }
     }
-    // Unique suffix fallback
-    let suffix_py = format!("/{path}.py");
-    let suffix_init = format!("/{path}/__init__.py");
-    let matches: Vec<i64> = index
-        .file_id_by_rel
-        .iter()
-        .filter(|(rel, _)| rel.ends_with(&suffix_py) || rel.ends_with(&suffix_init))
-        .map(|(_, &fid)| fid)
-        .collect();
-    if matches.len() == 1 {
+    // O(1) unique suffix fallback
+    if let Some(matches) = index.py_suffix.get(&path)
+        && matches.len() == 1
+    {
         out.push(matches[0]);
     }
 }
@@ -1230,7 +1396,6 @@ fn probe_python_path(base: &str, index: &RepoSymbolIndex, out: &mut Vec<i64>) {
 fn resolve_go_package_files(spec: &str, index: &RepoSymbolIndex, out: &mut Vec<i64>) {
     let norm = normalize_rel_path(spec);
     let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-    // Try longest suffix first (e.g. `example.com/app/internal/auth` -> `internal/auth`, then `auth`)
     for start in 0..segments.len() {
         let candidate_dir = segments[start..].join("/");
         if let Some(fids) = index.files_by_dir.get(&candidate_dir) {
@@ -1279,7 +1444,7 @@ fn join_dir(dir: &str, sub: &str) -> String {
     }
 }
 
-fn join_rel_path(base_dir: &str, rel_spec: &str) -> String {
+fn join_rel_segments(base_dir: &str, rel_spec: &str) -> String {
     let mut parts: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
     let normalized_spec = rel_spec.replace('\\', "/");
     for seg in normalized_spec.split('/') {

@@ -1654,3 +1654,621 @@ test('runs entry', () => {
     assert_eq!(r2.files_indexed, 0, "identical content with new mtime must skip via blake3");
     assert!(r2.files_skipped_unchanged >= 5);
 }
+
+#[test]
+fn rejects_reserved_and_invalid_repo_source_names() {
+    let (_home, brain) = open_test_brain();
+    let base = TempDir::new().unwrap();
+
+    // Explicit reserved names (case-insensitive) and traversal/Windows reserved names
+    let ok_dir = base.path().join("ok-repo");
+    fs::create_dir_all(&ok_dir).unwrap();
+    write_fixture(&ok_dir, "src/a.rs", "pub fn a() {}\n");
+
+    for bad_name in ["vault", "VAULT", "global", "Global", "../evil", "CON", "foo."] {
+        let err = brain
+            .index_repo(IndexRepoParams {
+                path: ok_dir.to_string_lossy().to_string(),
+                name: Some(bad_name.into()),
+                full: false,
+            })
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("reserved") || err.to_string().contains("invalid source"),
+            "unexpected error for `{bad_name}`: {err}"
+        );
+    }
+
+    // Derived basename "vault" and "Global" must ALSO be rejected when `name: None`
+    for dir_name in ["vault", "Global"] {
+        let bad_dir = base.path().join(dir_name);
+        fs::create_dir_all(&bad_dir).unwrap();
+        write_fixture(&bad_dir, "src/x.rs", "pub fn x() {}\n");
+        let err = brain
+            .index_repo(IndexRepoParams {
+                path: bad_dir.to_string_lossy().to_string(),
+                name: None,
+                full: false,
+            })
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("reserved"),
+            "expected reserved error for basename `{dir_name}`, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn stale_embeddings_cleaned_and_doc_page_id_preserved_across_edits() {
+    let (_home, brain) = open_test_brain();
+    let repo = TempDir::new().unwrap();
+
+    write_fixture(
+        repo.path(),
+        "README.md",
+        "# Docs\n\nPrimary entry: `verify_token`.\n",
+    );
+    write_fixture(
+        repo.path(),
+        "src/auth.rs",
+        "pub fn verify_token() -> bool { true }\npub fn helper_fn() -> bool { true }\n",
+    );
+    write_fixture(
+        repo.path(),
+        "src/drop.rs",
+        "pub fn drop_me() {}\n",
+    );
+
+    brain
+        .index_repo(IndexRepoParams {
+            path: repo.path().to_string_lossy().to_string(),
+            name: Some("emb-repo".into()),
+            full: false,
+        })
+        .unwrap();
+
+    let (source_id, doc_page_id, doc_slug, old_chunk_id, auth_sym_id, drop_sym_id) = {
+        let conn = brain.db().connect().unwrap();
+        let source_id = Db::resolve_source_id(&conn, "emb-repo").unwrap().unwrap();
+        let (doc_page_id, doc_slug): (i64, String) = conn
+            .query_row(
+                "SELECT id, slug FROM pages WHERE source_id = ?1 AND kind = 'doc'",
+                params![source_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let old_chunk_id: i64 = conn
+            .query_row(
+                "SELECT id FROM chunks WHERE page_id = ?1 LIMIT 1",
+                params![doc_page_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let auth_sym_id: i64 = conn
+            .query_row(
+                "SELECT id FROM symbols WHERE name = 'verify_token'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let drop_sym_id: i64 = conn
+            .query_row(
+                "SELECT id FROM symbols WHERE name = 'drop_me'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (
+            source_id,
+            doc_page_id,
+            doc_slug,
+            old_chunk_id,
+            auth_sym_id,
+            drop_sym_id,
+        )
+    };
+
+    // Seed synthetic embeddings for chunk + both symbols, a fact linked to doc_page_id,
+    // and an unresolved incoming wiki link targeting `doc_slug`.
+    let now = now_unix();
+    let vec_blob = vec![0u8; 16];
+    brain
+        .db()
+        .with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO embeddings(target_kind, target_id, source_id, model, dims, quant, vector, scale, content_hash, created_at)
+                 VALUES ('chunk', ?1, ?2, 'test-m', 4, 'f32', ?3, 1.0, 'h1', ?4)",
+                params![old_chunk_id, source_id, vec_blob, now],
+            )?;
+            tx.execute(
+                "INSERT INTO embeddings(target_kind, target_id, source_id, model, dims, quant, vector, scale, content_hash, created_at)
+                 VALUES ('symbol', ?1, ?2, 'test-m', 4, 'f32', ?3, 1.0, 'h2', ?4)",
+                params![auth_sym_id, source_id, vec_blob, now],
+            )?;
+            tx.execute(
+                "INSERT INTO embeddings(target_kind, target_id, source_id, model, dims, quant, vector, scale, content_hash, created_at)
+                 VALUES ('symbol', ?1, ?2, 'test-m', 4, 'f32', ?3, 1.0, 'h3', ?4)",
+                params![drop_sym_id, source_id, vec_blob, now],
+            )?;
+            tx.execute(
+                "INSERT INTO facts(source_id, page_id, subject, predicate, object, rationale, confidence, status, created_at, updated_at, last_accessed_at)
+                 VALUES (?1, ?2, 'readme', 'describes', 'auth flow', 'pinned', 1.0, 'active', ?3, ?3, ?3)",
+                params![source_id, doc_page_id, now],
+            )?;
+            let vault_id = Db::resolve_source_id(tx, crate::db::VAULT_SOURCE_NAME)?.unwrap();
+            tx.execute(
+                "INSERT INTO pages(slug, source_id, title, kind, summary, updated_at)
+                 VALUES ('notes/ref-doc', ?1, 'Ref Doc', 'note', '', ?2)",
+                params![vault_id, now],
+            )?;
+            let note_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO links(src_page_id, dst_slug, dst_page_id, dst_symbol, dst_symbol_id, kind, context)
+                 VALUES (?1, ?2, NULL, NULL, NULL, 'wiki', 'See README')",
+                params![note_id, doc_slug],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // 1. Doc-only edit: preserves `pages.id`, keeps `facts.page_id`, deletes stale chunk embedding,
+    // backfills incoming `links.dst_page_id`, and backfills new `code_ref` (`helper_fn`).
+    thread::sleep(Duration::from_millis(20));
+    write_fixture(
+        repo.path(),
+        "README.md",
+        "# Docs Updated\n\nNow also calls `helper_fn`.\n",
+    );
+    brain
+        .index_repo(IndexRepoParams {
+            path: repo.path().to_string_lossy().to_string(),
+            name: Some("emb-repo".into()),
+            full: false,
+        })
+        .unwrap();
+
+    {
+        let conn = brain.db().connect().unwrap();
+        let new_page_id: i64 = conn
+            .query_row(
+                "SELECT id FROM pages WHERE slug = ?1",
+                params![doc_slug],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_page_id, doc_page_id, "doc page ID must be preserved across edits");
+
+        let fact_page_id: Option<i64> = conn
+            .query_row(
+                "SELECT page_id FROM facts WHERE subject = 'readme'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fact_page_id, Some(doc_page_id), "fact page_id must remain attached");
+
+        let stale_chunk_emb: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM embeddings WHERE target_kind = 'chunk' AND target_id = ?1",
+                params![old_chunk_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale_chunk_emb, 0, "stale chunk embedding must be deleted");
+
+        let backfilled_dst_page: Option<i64> = conn
+            .query_row(
+                "SELECT dst_page_id FROM links WHERE dst_slug = ?1",
+                params![doc_slug],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(backfilled_dst_page, Some(doc_page_id), "links.dst_page_id must be backfilled");
+
+        let helper_link_sym: Option<i64> = conn
+            .query_row(
+                "SELECT dst_symbol_id FROM links WHERE src_page_id = ?1 AND dst_symbol = 'helper_fn'",
+                params![doc_page_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(helper_link_sym.is_some(), "doc-only edit must backfill links.dst_symbol_id");
+    }
+
+    // 2. Update `src/auth.rs` and delete `src/drop.rs` -> both stale symbol embeddings must be deleted!
+    thread::sleep(Duration::from_millis(20));
+    write_fixture(
+        repo.path(),
+        "src/auth.rs",
+        "pub fn verify_token() -> bool { false }\npub fn helper_fn() -> bool { true }\n",
+    );
+    fs::remove_file(repo.path().join("src/drop.rs")).unwrap();
+
+    brain
+        .index_repo(IndexRepoParams {
+            path: repo.path().to_string_lossy().to_string(),
+            name: Some("emb-repo".into()),
+            full: false,
+        })
+        .unwrap();
+
+    {
+        let conn = brain.db().connect().unwrap();
+        let remaining_sym_embs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM embeddings WHERE target_kind = 'symbol'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            remaining_sym_embs, 0,
+            "stale symbol embeddings must be removed on file update and deletion"
+        );
+    }
+}
+
+#[test]
+fn repo_doc_slug_sanitization_collision_safety_and_code_ref_filter() {
+    use crate::code::extract::{is_likely_code_ref, make_repo_doc_slug};
+    use crate::text::normalize_slug;
+
+    let s_dash = make_repo_doc_slug("my-repo", "docs/foo-bar.md");
+    let s_space = make_repo_doc_slug("my-repo", "docs/foo bar.md");
+    assert_ne!(s_dash, s_space, "normalized non-slug chars must get a hash suffix to avoid collisions");
+    assert!(normalize_slug(&s_dash).is_ok());
+    assert!(normalize_slug(&s_space).is_ok());
+
+    for tricky in [
+        "docs/.hidden./a..b.md",
+        "docs/CON.md",
+        "docs/aux/NUL.MD",
+        "docs/trailing..md",
+        "docs/weird!@#$%^&().md",
+    ] {
+        let slug = make_repo_doc_slug("my-repo", tricky);
+        assert!(
+            normalize_slug(&slug).is_ok(),
+            "slug `{slug}` from `{tricky}` must pass normalize_slug"
+        );
+    }
+
+    let long_a = format!("docs/{}/guide_a.md", "segment-long-name/".repeat(12));
+    let long_b = format!("docs/{}/guide_b.md", "segment-long-name/".repeat(12));
+    let slug_a = make_repo_doc_slug("my-repo", &long_a);
+    let slug_b = make_repo_doc_slug("my-repo", &long_b);
+    assert!(slug_a.len() <= 160);
+    assert!(slug_b.len() <= 160);
+    assert_ne!(slug_a, slug_b, "truncated long paths must remain distinct via hash suffix");
+    assert!(normalize_slug(&slug_a).is_ok());
+    assert!(normalize_slug(&slug_b).is_ok());
+
+    // Common filenames must be excluded from `is_likely_code_ref`
+    for filename in [
+        "README.md",
+        "Cargo.toml",
+        "package.json",
+        "AuthService.ts",
+        "config.yaml",
+        "schema.sql",
+    ] {
+        assert!(
+            !is_likely_code_ref(filename),
+            "filename `{filename}` should not be treated as a code_ref"
+        );
+    }
+    for sym in ["verify_token", "AuthService::verify", "AuthService.verify", "handleAuth"] {
+        assert!(is_likely_code_ref(sym), "symbol `{sym}` should be recognized as code_ref");
+    }
+}
+
+#[test]
+fn duplicate_call_sites_bfs_and_dense_diamond_flow_cap() {
+    let (_home, brain) = open_test_brain();
+    let repo = TempDir::new().unwrap();
+
+    // 1. One hot caller invokes `target_fn` 40 times + 5 distinct callers + outer caller
+    let mut dup_src = String::from("pub fn target_fn() {}\n");
+    dup_src.push_str("pub fn hot_caller() {\n");
+    for _ in 0..40 {
+        dup_src.push_str("    target_fn();\n");
+    }
+    dup_src.push_str("}\n");
+    dup_src.push_str("pub fn outer_caller() { hot_caller(); }\n");
+    for i in 0..5 {
+        dup_src.push_str(&format!("pub fn caller_{i}() {{ target_fn(); }}\n"));
+    }
+    write_fixture(repo.path(), "src/dups.rs", &dup_src);
+
+    // 2. Dense 5-layer diamond graph (4 nodes per layer -> 4^4 = 256 shortest paths)
+    let mut dense = String::from("pub fn flow_start() {\n");
+    for j in 0..4 {
+        dense.push_str(&format!("    l1_{j}();\n"));
+    }
+    dense.push_str("}\n");
+    for layer in 1..=4 {
+        for i in 0..4 {
+            dense.push_str(&format!("pub fn l{layer}_{i}() {{\n"));
+            if layer < 4 {
+                for j in 0..4 {
+                    dense.push_str(&format!("    l{}_{j}();\n", layer + 1));
+                }
+            } else {
+                dense.push_str("    flow_end();\n");
+            }
+            dense.push_str("}\n");
+        }
+    }
+    dense.push_str("pub fn flow_end() {}\n");
+    write_fixture(repo.path(), "src/dense.rs", &dense);
+
+    brain
+        .index_repo(IndexRepoParams {
+            path: repo.path().to_string_lossy().to_string(),
+            name: Some("graph-stress".into()),
+            full: false,
+        })
+        .unwrap();
+
+    let callers = brain
+        .code_callers(CodeGraphParams {
+            symbol: "target_fn".into(),
+            source: Some("graph-stress".into()),
+            depth: Some(3),
+            limit: None,
+        })
+        .unwrap();
+    let names: Vec<&str> = callers.nodes.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names.len(), 7, "expected hot_caller + 5 callers + outer_caller, got {names:?}");
+    assert!(names.contains(&"outer_caller"));
+
+    let flow = brain
+        .code_flow(CodeFlowParams {
+            from: "flow_start".into(),
+            to: "flow_end".into(),
+            source: Some("graph-stress".into()),
+            max_depth: Some(8),
+        })
+        .unwrap();
+    assert_eq!(flow.paths.len(), 5, "bounded at max 5 shortest paths");
+    for p in &flow.paths {
+        assert_eq!(p.len(), 6);
+        assert_eq!(p.first().unwrap().name, "flow_start");
+        assert_eq!(p.last().unwrap().name, "flow_end");
+    }
+}
+
+#[test]
+fn like_escaping_dotted_symbols_fact_isolation_fts_cap_and_empty_impl() {
+    use crate::code::query::build_safe_fts5_query;
+
+    let (_home, brain) = open_test_brain();
+    let repo_a = TempDir::new().unwrap();
+    let repo_b = TempDir::new().unwrap();
+
+    write_fixture(
+        repo_a.path(),
+        "src/auth.rs",
+        r#"
+pub struct AuthService;
+impl AuthService {
+    pub fn verify(&self) -> bool { true }
+}
+pub fn foo_bar() {}
+pub fn fooXbar() {}
+
+pub mod outer_mod {
+    impl {}
+    pub fn inside_outer() {}
+}
+"#,
+    );
+    write_fixture(repo_b.path(), "src/other.rs", "pub fn foo_bar() {}\n");
+
+    // Seed vault page with dotted `AuthService.verify`, facts across vault / repo-b / fooXbar
+    let now = now_unix();
+    brain
+        .index_repo(IndexRepoParams {
+            path: repo_a.path().to_string_lossy().to_string(),
+            name: Some("repo-a".into()),
+            full: false,
+        })
+        .unwrap();
+    brain
+        .index_repo(IndexRepoParams {
+            path: repo_b.path().to_string_lossy().to_string(),
+            name: Some("repo-b".into()),
+            full: false,
+        })
+        .unwrap();
+
+    brain
+        .db()
+        .with_write_tx(|tx| {
+            let vault_id = Db::resolve_source_id(tx, crate::db::VAULT_SOURCE_NAME)?.unwrap();
+            let repo_b_id = Db::resolve_source_id(tx, "repo-b")?.unwrap();
+            tx.execute(
+                "INSERT INTO pages(slug, source_id, title, kind, summary, updated_at)
+                 VALUES ('notes/dotted', ?1, 'Dotted Ref', 'note', '', ?2)",
+                params![vault_id, now],
+            )?;
+            let pid = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO links(src_page_id, dst_slug, dst_page_id, dst_symbol, dst_symbol_id, kind, context)
+                 VALUES (?1, NULL, NULL, 'AuthService.verify', NULL, 'code_ref', 'calls AuthService.verify')",
+                params![pid],
+            )?;
+            // Global vault fact about `foo_bar` -> SHOULD appear for `repo-a`
+            tx.execute(
+                "INSERT INTO facts(source_id, page_id, subject, predicate, object, rationale, confidence, status, created_at, updated_at, last_accessed_at)
+                 VALUES (?1, NULL, 'foo_bar', 'note', 'global vault rule', '', 0.9, 'active', ?2, ?2, ?2)",
+                params![vault_id, now],
+            )?;
+            // Vault fact about `fooXbar` -> must NOT match `foo_bar` (LIKE `_` must be escaped!)
+            tx.execute(
+                "INSERT INTO facts(source_id, page_id, subject, predicate, object, rationale, confidence, status, created_at, updated_at, last_accessed_at)
+                 VALUES (?1, NULL, 'fooXbar', 'note', 'wildcard decoy', '', 0.9, 'active', ?2, ?2, ?2)",
+                params![vault_id, now],
+            )?;
+            // Fact scoped to `repo-b` (and another placeholder vault-kind source `other-proj`) -> must NOT leak into `repo-a`!
+            tx.execute(
+                "INSERT INTO facts(source_id, page_id, subject, predicate, object, rationale, confidence, status, created_at, updated_at, last_accessed_at)
+                 VALUES (?1, NULL, 'foo_bar', 'note', 'repo-b private fact', '', 0.9, 'active', ?2, ?2, ?2)",
+                params![repo_b_id, now],
+            )?;
+            let placeholder_id =
+                Db::ensure_named_source(tx, "other-proj", SourceKind::Vault, "/tmp/other")?;
+            tx.execute(
+                "INSERT INTO facts(source_id, page_id, subject, predicate, object, rationale, confidence, status, created_at, updated_at, last_accessed_at)
+                 VALUES (?1, NULL, 'foo_bar', 'note', 'other-proj leaked fact', '', 0.9, 'active', ?2, ?2, ?2)",
+                params![placeholder_id, now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Backfill dotted `AuthService.verify` link
+    let repo_a_id = {
+        let conn = brain.db().connect().unwrap();
+        Db::resolve_source_id(&conn, "repo-a").unwrap().unwrap()
+    };
+    crate::code::indexer::backfill_link_symbols(brain.db(), repo_a_id).unwrap();
+
+    // Dotted `code_def("AuthService.verify")` resolves cleanly & includes the linked vault page!
+    let dotted_def = brain
+        .code_def(CodeSymbolParams {
+            symbol: "AuthService.verify".into(),
+            source: Some("repo-a".into()),
+            limit: None,
+        })
+        .unwrap();
+    assert_eq!(dotted_def.definitions.len(), 1);
+    assert_eq!(
+        dotted_def.definitions[0].qualified_name,
+        "src/auth.rs::AuthService::verify"
+    );
+    assert!(
+        dotted_def
+            .linked_pages
+            .iter()
+            .any(|p| p.src_slug == "notes/dotted")
+    );
+
+    // Empty `impl {}` inside `mod outer_mod` did NOT pop `outer_mod` from `container_stack`!
+    let inner = brain
+        .code_def(CodeSymbolParams {
+            symbol: "inside_outer".into(),
+            source: Some("repo-a".into()),
+            limit: None,
+        })
+        .unwrap();
+    assert_eq!(
+        inner.definitions[0].qualified_name,
+        "src/auth.rs::outer_mod::inside_outer"
+    );
+
+    // `code_def("foo_bar", source: "repo-a")`: ONLY global `vault` fact for `foo_bar`,
+    // NO wildcard `fooXbar` match, NO `repo-b` or `other-proj` leakage!
+    let fb = brain
+        .code_def(CodeSymbolParams {
+            symbol: "foo_bar".into(),
+            source: Some("repo-a".into()),
+            limit: None,
+        })
+        .unwrap();
+    let fact_objs: Vec<&str> = fb.linked_facts.iter().map(|f| f.object.as_str()).collect();
+    assert_eq!(fact_objs, vec!["global vault rule"]);
+
+    // FTS5 token cap at 24 tokens
+    let many_words = (0..50).map(|i| format!("tok{i}")).collect::<Vec<_>>().join(" ");
+    let fts_q = build_safe_fts5_query(&many_words).unwrap();
+    assert_eq!(fts_q.split(" AND ").count(), 24);
+}
+
+#[test]
+fn ensure_fresh_tracks_committed_head_changes_and_survives_missing_repo() {
+    let (_home, brain) = open_test_brain();
+    let repo = TempDir::new().unwrap();
+
+    let run_git = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("git must be installed");
+        assert!(status.success(), "git {args:?} failed");
+    };
+
+    run_git(&["init", "-q"]);
+    write_fixture(repo.path(), "src/lib.rs", "pub fn v1_fn() {}\n");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "v1"]);
+
+    brain
+        .index_repo(IndexRepoParams {
+            path: repo.path().to_string_lossy().to_string(),
+            name: Some("head-track".into()),
+            full: false,
+        })
+        .unwrap();
+
+    // Make an empty commit -> HEAD changes without dirty files!
+    run_git(&["commit", "-q", "--allow-empty", "-m", "empty"]);
+    let fresh_map: Mutex<HashMap<i64, Instant>> = Mutex::new(HashMap::new());
+    crate::code::ensure_fresh(brain.db(), Some("head-track"), &fresh_map).unwrap();
+
+    let expected_head = crate::code::indexer::git_head_commit(repo.path()).unwrap();
+    let stored_head: String = {
+        let conn = brain.db().connect().unwrap();
+        conn.query_row(
+            "SELECT head_commit FROM sources WHERE name = 'head-track'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(stored_head, expected_head, "head_commit must update on empty commit too");
+
+    // Make a real committed edit -> ensure_fresh catches it via git diff between HEADs
+    thread::sleep(Duration::from_millis(20));
+    write_fixture(
+        repo.path(),
+        "src/lib.rs",
+        "pub fn v1_fn() {}\npub fn v2_committed_fn() {}\n",
+    );
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "v2"]);
+
+    let fresh_map2: Mutex<HashMap<i64, Instant>> = Mutex::new(HashMap::new());
+    crate::code::ensure_fresh(brain.db(), Some("head-track"), &fresh_map2).unwrap();
+    let def = crate::code::code_def(
+        brain.db(),
+        CodeSymbolParams {
+            symbol: "v2_committed_fn".into(),
+            source: Some("head-track".into()),
+            limit: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(def.definitions.len(), 1);
+
+    // Dropping the repo directory must NOT make `code_def` fail during `ensure_fresh`
+    drop(repo);
+    let fresh_map3: Mutex<HashMap<i64, Instant>> = Mutex::new(HashMap::new());
+    crate::code::ensure_fresh(brain.db(), Some("head-track"), &fresh_map3).unwrap();
+    let def_still = crate::code::code_def(
+        brain.db(),
+        CodeSymbolParams {
+            symbol: "v2_committed_fn".into(),
+            source: Some("head-track".into()),
+            limit: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(def_still.definitions.len(), 1);
+}

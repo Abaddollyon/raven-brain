@@ -1,13 +1,15 @@
 use crate::code::lang::{is_test_file, normalize_rel_path};
 use crate::db::Db;
 use crate::error::Result;
-use crate::text::split_identifiers;
+use crate::text::{escape_like, split_identifiers};
 use crate::types::*;
 use rusqlite::{Connection, params, params_from_iter, types::Value};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 const MAX_FLOW_DEPTH: usize = 8;
 const MAX_FLOW_PATHS: usize = 5;
+const MAX_FLOW_EXPANSIONS: usize = 50_000;
+const MAX_FTS_TOKENS: usize = 24;
 
 /// `code_def`: exact -> qualified -> FTS5 match, plus linked vault/doc pages and active facts.
 pub fn code_def(db: &Db, params_in: CodeSymbolParams) -> Result<CodeDefResponse> {
@@ -43,6 +45,7 @@ pub fn code_def(db: &Db, params_in: CodeSymbolParams) -> Result<CodeDefResponse>
 }
 
 /// `code_refs`: all incoming edges matching resolved `callee_symbol_id` or unresolved `callee_name`.
+/// Uses an indexed `UNION` so SQLite drives via `idx_edges_callee_id` and `idx_edges_callee_name`.
 pub fn code_refs(db: &Db, params_in: CodeSymbolParams) -> Result<CodeRefsResponse> {
     let conn = db.connect()?;
     let limit = params_in.limit.unwrap_or(50).clamp(1, 500);
@@ -72,58 +75,80 @@ pub fn code_refs(db: &Db, params_in: CodeSymbolParams) -> Result<CodeRefsRespons
     // Resolve exact/qualified targets (do not FTS-fuzz here so refs remain precise).
     let matched = find_matching_symbols(&conn, trimmed, source_id, 50, false)?;
     let matched_ids: Vec<i64> = matched.iter().map(|s| s.id).collect();
-    let leaf_name = trimmed
+    let norm_dotted = normalize_dotted_symbol(trimmed);
+    let leaf_name = norm_dotted
         .rsplit("::")
         .next()
         .unwrap_or(trimmed)
         .to_string();
 
-    let mut sql = String::from(
-        "SELECT
-            so.name,
-            f.rel_path,
-            e.line,
-            e.kind,
-            e.confidence,
-            caller.name,
-            caller.qualified_name,
-            e.callee_name,
-            e.callee_symbol_id
+    let mut name_terms: Vec<String> = vec![trimmed.to_string()];
+    if leaf_name != trimmed {
+        name_terms.push(leaf_name);
+    }
+
+    let base_select = "SELECT
+            e.id AS edge_id,
+            so.name AS src_name,
+            f.rel_path AS file_path,
+            e.line AS line,
+            e.kind AS edge_kind,
+            e.confidence AS confidence,
+            caller.name AS caller_name,
+            caller.qualified_name AS caller_qualified,
+            e.callee_name AS callee_name,
+            e.callee_symbol_id AS callee_symbol_id
          FROM symbol_edges e
          JOIN files f ON f.id = e.file_id
          JOIN sources so ON so.id = e.source_id
-         LEFT JOIN symbols caller ON caller.id = e.caller_symbol_id
-         WHERE (",
-    );
+         LEFT JOIN symbols caller ON caller.id = e.caller_symbol_id";
 
+    let mut branches: Vec<String> = Vec::new();
     let mut bind_vals: Vec<Value> = Vec::new();
+
     if !matched_ids.is_empty() {
-        let placeholders = vec!["?"; matched_ids.len()].join(", ");
-        sql.push_str(&format!("e.callee_symbol_id IN ({placeholders}) OR "));
-        for id in &matched_ids {
-            bind_vals.push(Value::Integer(*id));
+        let ph = vec!["?"; matched_ids.len()].join(", ");
+        let mut b1 = format!("{base_select} WHERE e.callee_symbol_id IN ({ph})");
+        for &id in &matched_ids {
+            bind_vals.push(Value::Integer(id));
         }
-    }
-    sql.push_str("(e.callee_symbol_id IS NULL AND (e.callee_name = ? OR e.callee_name = ?)))");
-    bind_vals.push(Value::Text(trimmed.to_string()));
-    bind_vals.push(Value::Text(leaf_name));
-
-    if let Some(sid) = source_id {
-        sql.push_str(" AND e.source_id = ?");
-        bind_vals.push(Value::Integer(sid));
+        if let Some(sid) = source_id {
+            b1.push_str(" AND e.source_id = ?");
+            bind_vals.push(Value::Integer(sid));
+        }
+        branches.push(b1);
     }
 
-    sql.push_str(
-        " ORDER BY
-            CASE e.confidence
+    {
+        let ph = vec!["?"; name_terms.len()].join(", ");
+        let mut b2 = format!(
+            "{base_select} WHERE e.callee_symbol_id IS NULL AND e.callee_name IN ({ph})"
+        );
+        for n in &name_terms {
+            bind_vals.push(Value::Text(n.clone()));
+        }
+        if let Some(sid) = source_id {
+            b2.push_str(" AND e.source_id = ?");
+            bind_vals.push(Value::Integer(sid));
+        }
+        branches.push(b2);
+    }
+
+    let sql = format!(
+        "SELECT src_name, file_path, line, edge_kind, confidence,
+                caller_name, caller_qualified, callee_name, callee_symbol_id
+         FROM ({}) sub
+         ORDER BY
+            CASE confidence
                 WHEN 'exact' THEN 0
                 WHEN 'import' THEN 1
                 WHEN 'unique_export' THEN 2
                 ELSE 3
             END ASC,
-            f.rel_path ASC,
-            e.line ASC
-          LIMIT ?",
+            file_path ASC,
+            line ASC
+         LIMIT ?",
+        branches.join(" UNION ")
     );
     bind_vals.push(Value::Integer(limit as i64));
 
@@ -155,7 +180,7 @@ pub fn code_refs(db: &Db, params_in: CodeSymbolParams) -> Result<CodeRefsRespons
     })
 }
 
-/// `code_callers`: bounded recursive CTE reverse call graph (`depth` clamped `1..=5`, cycle guard).
+/// `code_callers`: bounded level-by-level reverse call graph (`depth` clamped `1..=5`, global visited guard).
 pub fn code_callers(db: &Db, params_in: CodeGraphParams) -> Result<CodeGraphResponse> {
     let conn = db.connect()?;
     let depth = params_in
@@ -190,8 +215,7 @@ pub fn code_callers(db: &Db, params_in: CodeGraphParams) -> Result<CodeGraphResp
         });
     }
 
-    let root_ids: Vec<i64> = roots.iter().map(|s| s.id).collect();
-    let nodes = walk_callers_cte(&conn, &root_ids, depth, limit)?;
+    let nodes = walk_callers_bfs(&conn, &roots, depth, limit)?;
 
     Ok(CodeGraphResponse {
         query: params_in.symbol,
@@ -202,7 +226,7 @@ pub fn code_callers(db: &Db, params_in: CodeGraphParams) -> Result<CodeGraphResp
     })
 }
 
-/// `code_callees`: bounded recursive CTE forward call graph (`depth` clamped `1..=5`, cycle guard).
+/// `code_callees`: bounded level-by-level forward call graph (`depth` clamped `1..=5`, global visited guard).
 pub fn code_callees(db: &Db, params_in: CodeGraphParams) -> Result<CodeGraphResponse> {
     let conn = db.connect()?;
     let depth = params_in
@@ -238,7 +262,7 @@ pub fn code_callees(db: &Db, params_in: CodeGraphParams) -> Result<CodeGraphResp
     }
 
     let root_ids: Vec<i64> = roots.iter().map(|s| s.id).collect();
-    let nodes = walk_callees_cte(&conn, &root_ids, depth, limit)?;
+    let nodes = walk_callees_bfs(&conn, &root_ids, depth, limit)?;
 
     Ok(CodeGraphResponse {
         query: params_in.symbol,
@@ -249,7 +273,8 @@ pub fn code_callees(db: &Db, params_in: CodeGraphParams) -> Result<CodeGraphResp
     })
 }
 
-/// `code_flow`: bounded shortest path BFS (`max_depth` clamped `1..=8`, up to 5 shortest paths).
+/// `code_flow`: bounded shortest path BFS (`max_depth` clamped `1..=8`, up to 5 shortest paths,
+/// hard expansion cap `50_000` to protect against dense diamond blowups).
 pub fn code_flow(db: &Db, params_in: CodeFlowParams) -> Result<CodeFlowResponse> {
     let conn = db.connect()?;
     let max_depth = params_in
@@ -300,7 +325,6 @@ pub fn code_flow(db: &Db, params_in: CodeFlowParams) -> Result<CodeFlowResponse>
     }
 
     if found_paths.is_empty() {
-        // Level-by-level BFS collecting up to MAX_FLOW_PATHS shortest paths.
         let mut queue: VecDeque<Vec<(i64, Option<EdgeConfidence>)>> = VecDeque::new();
         let mut best_depth: HashMap<i64, usize> = HashMap::new();
         for s in &from_syms {
@@ -310,8 +334,13 @@ pub fn code_flow(db: &Db, params_in: CodeFlowParams) -> Result<CodeFlowResponse>
 
         let mut outgoing_cache: HashMap<i64, Vec<(i64, EdgeConfidence)>> = HashMap::new();
         let mut shortest_found_depth: Option<usize> = None;
+        let mut expansions: usize = 0;
 
         while let Some(path) = queue.pop_front() {
+            expansions += 1;
+            if expansions > MAX_FLOW_EXPANSIONS {
+                break;
+            }
             let cur_depth = path.len() - 1;
             if let Some(target_d) = shortest_found_depth
                 && cur_depth >= target_d
@@ -351,7 +380,10 @@ pub fn code_flow(db: &Db, params_in: CodeFlowParams) -> Result<CodeFlowResponse>
                     if found_paths.len() >= MAX_FLOW_PATHS {
                         break;
                     }
-                } else if shortest_found_depth.is_none() && next_depth < max_depth {
+                } else if shortest_found_depth.is_none()
+                    && next_depth < max_depth
+                    && queue.len() + expansions < MAX_FLOW_EXPANSIONS
+                {
                     queue.push_back(next_path);
                 }
             }
@@ -461,10 +493,9 @@ pub fn code_blast(db: &Db, params_in: CodeBlastParams) -> Result<CodeBlastRespon
         impacted_file_set.insert(s.file_path.clone());
     }
 
-    // 2. Walk reverse callers via bounded recursive CTE.
-    let root_ids: Vec<i64> = matched_symbols.iter().map(|s| s.id).collect();
-    let impacted_callers = if !root_ids.is_empty() {
-        walk_callers_cte(&conn, &root_ids, depth, 500)?
+    // 2. Walk reverse callers via bounded level-by-level BFS.
+    let impacted_callers = if !matched_symbols.is_empty() {
+        walk_callers_bfs(&conn, &matched_symbols, depth, 500)?
     } else {
         Vec::new()
     };
@@ -475,7 +506,7 @@ pub fn code_blast(db: &Db, params_in: CodeBlastParams) -> Result<CodeBlastRespon
 
     // 3. Also capture any files with incoming edges (including top-level test/spec imports & calls
     // where `caller_symbol_id` may be NULL) targeting any matched or impacted symbol.
-    let mut all_impacted_sym_ids: Vec<i64> = root_ids.clone();
+    let mut all_impacted_sym_ids: Vec<i64> = matched_symbols.iter().map(|s| s.id).collect();
     for node in &impacted_callers {
         all_impacted_sym_ids.push(node.symbol_id);
     }
@@ -483,7 +514,7 @@ pub fn code_blast(db: &Db, params_in: CodeBlastParams) -> Result<CodeBlastRespon
     all_impacted_sym_ids.dedup();
 
     if !all_impacted_sym_ids.is_empty() {
-        for rel in find_files_referencing_symbols(&conn, &all_impacted_sym_ids)? {
+        for rel in find_files_referencing_symbols(&conn, &all_impacted_sym_ids, &matched_symbols)? {
             impacted_file_set.insert(rel);
         }
     }
@@ -512,210 +543,320 @@ pub fn code_blast(db: &Db, params_in: CodeBlastParams) -> Result<CodeBlastRespon
 }
 
 // ---------------------------------------------------------------------------
-// Recursive CTE Call Graph Walkers
+// Level-by-Level BFS Call Graph Walkers (Global Visited + Per-Hop Edge Dedup)
 // ---------------------------------------------------------------------------
 
-fn walk_callers_cte(
+struct HopEdgeRow {
+    caller_id: i64,
+    callee_id: i64,
+    node_id: i64,
+    name: String,
+    qualified_name: String,
+    kind: String,
+    file_path: String,
+    line: i64,
+    edge_kind: String,
+    confidence: EdgeConfidence,
+    via_symbol: String,
+}
+
+fn confidence_rank(c: EdgeConfidence) -> u8 {
+    match c {
+        EdgeConfidence::Exact => 0,
+        EdgeConfidence::Import => 1,
+        EdgeConfidence::UniqueExport => 2,
+        EdgeConfidence::NameMatch => 3,
+    }
+}
+
+fn walk_callers_bfs(
     conn: &Connection,
-    root_ids: &[i64],
+    roots: &[SymbolRecord],
     max_depth: usize,
     limit: usize,
 ) -> Result<Vec<GraphEdgeNode>> {
-    if root_ids.is_empty() {
+    if roots.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
-    let placeholders = vec!["?"; root_ids.len()].join(", ");
-    let cte_cap = (limit * 20).clamp(500, 10_000) as i64;
 
-    // Base step captures both resolved edges (`e.callee_symbol_id IN (...)`)
-    // and direct unresolved `name_match` edges in the same source referencing a root symbol's name.
-    let sql = format!(
-        "WITH RECURSIVE walk(depth, symbol_id, edge_kind, confidence, call_line, via_symbol, visited) AS (
-            SELECT
-                1 AS depth,
-                e.caller_symbol_id AS symbol_id,
-                e.kind AS edge_kind,
-                e.confidence AS confidence,
-                e.line AS call_line,
-                callee.qualified_name AS via_symbol,
-                ',' || callee.id || ',' || e.caller_symbol_id || ',' AS visited
-            FROM symbols callee
-            JOIN symbol_edges e ON (
-                e.callee_symbol_id = callee.id
-                OR (e.callee_symbol_id IS NULL AND e.source_id = callee.source_id AND e.callee_name = callee.name)
-            )
-            WHERE callee.id IN ({placeholders})
-              AND e.caller_symbol_id IS NOT NULL
-              AND e.caller_symbol_id != callee.id
-            UNION ALL
-            SELECT
-                w.depth + 1,
-                e.caller_symbol_id,
-                e.kind,
-                e.confidence,
-                e.line,
-                prev.qualified_name,
-                w.visited || e.caller_symbol_id || ','
-            FROM walk w
-            JOIN symbols prev ON prev.id = w.symbol_id
-            JOIN symbol_edges e ON e.callee_symbol_id = w.symbol_id
-            WHERE w.depth < ?
-              AND e.caller_symbol_id IS NOT NULL
-              AND INSTR(w.visited, ',' || e.caller_symbol_id || ',') = 0
-            LIMIT ?
-        )
-        SELECT
-            w.depth,
-            s.id,
-            s.name,
-            s.qualified_name,
-            s.kind,
-            f.rel_path,
-            w.call_line,
-            w.edge_kind,
-            w.confidence,
-            w.via_symbol
-        FROM walk w
-        JOIN symbols s ON s.id = w.symbol_id
-        JOIN files f ON f.id = s.file_id
-        ORDER BY
-            w.depth ASC,
-            CASE w.confidence
-                WHEN 'exact' THEN 0
-                WHEN 'import' THEN 1
-                WHEN 'unique_export' THEN 2
-                ELSE 3
-            END ASC,
-            f.rel_path ASC,
-            w.call_line ASC"
-    );
+    let mut visited: HashSet<i64> = roots.iter().map(|s| s.id).collect();
+    let mut frontier: Vec<i64> = roots.iter().map(|s| s.id).collect();
+    let mut out: Vec<GraphEdgeNode> = Vec::new();
 
-    let mut vals: Vec<Value> = root_ids.iter().map(|&id| Value::Integer(id)).collect();
-    vals.push(Value::Integer(max_depth as i64));
-    vals.push(Value::Integer(cte_cap));
+    // Load `(source_id, name, id, qualified_name)` of roots for hop-1 unresolved `name_match` lookup.
+    let root_meta = load_root_source_meta(conn, &frontier)?;
 
-    let root_set: HashSet<i64> = root_ids.iter().copied().collect();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(vals), map_graph_edge_node)?;
-    dedup_graph_nodes(rows, &root_set, limit)
-}
-
-fn walk_callees_cte(
-    conn: &Connection,
-    root_ids: &[i64],
-    max_depth: usize,
-    limit: usize,
-) -> Result<Vec<GraphEdgeNode>> {
-    if root_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let placeholders = vec!["?"; root_ids.len()].join(", ");
-    let cte_cap = (limit * 20).clamp(500, 10_000) as i64;
-
-    let sql = format!(
-        "WITH RECURSIVE walk(depth, symbol_id, edge_kind, confidence, call_line, via_symbol, visited) AS (
-            SELECT
-                1 AS depth,
-                e.callee_symbol_id AS symbol_id,
-                e.kind AS edge_kind,
-                e.confidence AS confidence,
-                e.line AS call_line,
-                caller.qualified_name AS via_symbol,
-                ',' || caller.id || ',' || e.callee_symbol_id || ',' AS visited
-            FROM symbols caller
-            JOIN symbol_edges e ON e.caller_symbol_id = caller.id
-            WHERE caller.id IN ({placeholders})
-              AND e.callee_symbol_id IS NOT NULL
-              AND e.callee_symbol_id != caller.id
-            UNION ALL
-            SELECT
-                w.depth + 1,
-                e.callee_symbol_id,
-                e.kind,
-                e.confidence,
-                e.line,
-                prev.qualified_name,
-                w.visited || e.callee_symbol_id || ','
-            FROM walk w
-            JOIN symbols prev ON prev.id = w.symbol_id
-            JOIN symbol_edges e ON e.caller_symbol_id = w.symbol_id
-            WHERE w.depth < ?
-              AND e.callee_symbol_id IS NOT NULL
-              AND INSTR(w.visited, ',' || e.callee_symbol_id || ',') = 0
-            LIMIT ?
-        )
-        SELECT
-            w.depth,
-            s.id,
-            s.name,
-            s.qualified_name,
-            s.kind,
-            f.rel_path,
-            w.call_line,
-            w.edge_kind,
-            w.confidence,
-            w.via_symbol
-        FROM walk w
-        JOIN symbols s ON s.id = w.symbol_id
-        JOIN files f ON f.id = s.file_id
-        ORDER BY
-            w.depth ASC,
-            CASE w.confidence
-                WHEN 'exact' THEN 0
-                WHEN 'import' THEN 1
-                WHEN 'unique_export' THEN 2
-                ELSE 3
-            END ASC,
-            f.rel_path ASC,
-            w.call_line ASC"
-    );
-
-    let mut vals: Vec<Value> = root_ids.iter().map(|&id| Value::Integer(id)).collect();
-    vals.push(Value::Integer(max_depth as i64));
-    vals.push(Value::Integer(cte_cap));
-
-    let root_set: HashSet<i64> = root_ids.iter().copied().collect();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(vals), map_graph_edge_node)?;
-    dedup_graph_nodes(rows, &root_set, limit)
-}
-
-fn map_graph_edge_node(row: &rusqlite::Row<'_>) -> rusqlite::Result<GraphEdgeNode> {
-    let conf_str: String = row.get(8)?;
-    Ok(GraphEdgeNode {
-        depth: row.get::<_, i64>(0)? as usize,
-        symbol_id: row.get(1)?,
-        name: row.get(2)?,
-        qualified_name: row.get(3)?,
-        kind: row.get(4)?,
-        file_path: row.get(5)?,
-        line: row.get(6)?,
-        edge_kind: row.get(7)?,
-        confidence: EdgeConfidence::parse(&conf_str),
-        via_symbol: row.get(9)?,
-    })
-}
-
-fn dedup_graph_nodes<I>(
-    rows: I,
-    root_set: &HashSet<i64>,
-    limit: usize,
-) -> Result<Vec<GraphEdgeNode>>
-where
-    I: Iterator<Item = rusqlite::Result<GraphEdgeNode>>,
-{
-    let mut seen: HashSet<i64> = HashSet::new();
-    let mut out = Vec::new();
-    for r in rows {
-        let node = r?;
-        if root_set.contains(&node.symbol_id) {
-            continue;
+    for depth in 1..=max_depth {
+        if frontier.is_empty() || out.len() >= limit {
+            break;
         }
-        if seen.insert(node.symbol_id) {
-            out.push(node);
+
+        let mut hop_rows: Vec<HopEdgeRow> = Vec::new();
+
+        // Indexed resolved callers (`idx_edges_callee_id`)
+        for chunk in frontier.chunks(400) {
+            let ph = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT
+                    e.caller_symbol_id,
+                    e.callee_symbol_id,
+                    caller.name,
+                    caller.qualified_name,
+                    caller.kind,
+                    f.rel_path,
+                    e.line,
+                    e.kind,
+                    e.confidence,
+                    callee.qualified_name
+                 FROM symbol_edges e
+                 JOIN symbols caller ON caller.id = e.caller_symbol_id
+                 JOIN files f ON f.id = caller.file_id
+                 JOIN symbols callee ON callee.id = e.callee_symbol_id
+                 WHERE e.callee_symbol_id IN ({ph})
+                   AND e.caller_symbol_id IS NOT NULL"
+            );
+            let vals: Vec<Value> = chunk.iter().map(|&id| Value::Integer(id)).collect();
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(vals), |row| {
+                let caller_id: i64 = row.get(0)?;
+                let callee_id: i64 = row.get(1)?;
+                let conf_str: String = row.get(8)?;
+                Ok(HopEdgeRow {
+                    caller_id,
+                    callee_id,
+                    node_id: caller_id,
+                    name: row.get(2)?,
+                    qualified_name: row.get(3)?,
+                    kind: row.get(4)?,
+                    file_path: row.get(5)?,
+                    line: row.get(6)?,
+                    edge_kind: row.get(7)?,
+                    confidence: EdgeConfidence::parse(&conf_str),
+                    via_symbol: row.get(9)?,
+                })
+            })?;
+            for r in rows {
+                hop_rows.push(r?);
+            }
+        }
+
+        // At depth 1, also capture direct unresolved `name_match` callers using `idx_edges_callee_name`.
+        if depth == 1 {
+            let mut stmt = conn.prepare(
+                "SELECT
+                    e.caller_symbol_id,
+                    caller.name,
+                    caller.qualified_name,
+                    caller.kind,
+                    f.rel_path,
+                    e.line,
+                    e.kind,
+                    e.confidence
+                 FROM symbol_edges e
+                 JOIN symbols caller ON caller.id = e.caller_symbol_id
+                 JOIN files f ON f.id = caller.file_id
+                 WHERE e.source_id = ?1
+                   AND e.callee_name = ?2
+                   AND e.callee_symbol_id IS NULL
+                   AND e.caller_symbol_id IS NOT NULL",
+            )?;
+            for (root_id, src_id, root_name, root_qname) in &root_meta {
+                let rows = stmt.query_map(params![src_id, root_name], |row| {
+                    let caller_id: i64 = row.get(0)?;
+                    let conf_str: String = row.get(7)?;
+                    Ok(HopEdgeRow {
+                        caller_id,
+                        callee_id: *root_id,
+                        node_id: caller_id,
+                        name: row.get(1)?,
+                        qualified_name: row.get(2)?,
+                        kind: row.get(3)?,
+                        file_path: row.get(4)?,
+                        line: row.get(5)?,
+                        edge_kind: row.get(6)?,
+                        confidence: EdgeConfidence::parse(&conf_str),
+                        via_symbol: root_qname.clone(),
+                    })
+                })?;
+                for r in rows {
+                    hop_rows.push(r?);
+                }
+            }
+        }
+
+        // Deterministic sort: highest confidence first, then file path & line.
+        hop_rows.sort_by(|a, b| {
+            confidence_rank(a.confidence)
+                .cmp(&confidence_rank(b.confidence))
+                .then_with(|| a.file_path.cmp(&b.file_path))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.node_id.cmp(&b.node_id))
+        });
+
+        let mut seen_pairs: HashSet<(i64, i64)> = HashSet::new();
+        let mut next_frontier: Vec<i64> = Vec::new();
+        for row in hop_rows {
+            if !seen_pairs.insert((row.caller_id, row.callee_id)) {
+                continue;
+            }
+            if !visited.insert(row.node_id) {
+                continue;
+            }
+            next_frontier.push(row.node_id);
+            out.push(GraphEdgeNode {
+                depth,
+                symbol_id: row.node_id,
+                name: row.name,
+                qualified_name: row.qualified_name,
+                kind: row.kind,
+                file_path: row.file_path,
+                line: row.line,
+                edge_kind: row.edge_kind,
+                confidence: row.confidence,
+                via_symbol: row.via_symbol,
+            });
             if out.len() >= limit {
                 break;
             }
+        }
+
+        frontier = next_frontier;
+    }
+
+    Ok(out)
+}
+
+fn walk_callees_bfs(
+    conn: &Connection,
+    root_ids: &[i64],
+    max_depth: usize,
+    limit: usize,
+) -> Result<Vec<GraphEdgeNode>> {
+    if root_ids.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut visited: HashSet<i64> = root_ids.iter().copied().collect();
+    let mut frontier: Vec<i64> = root_ids.to_vec();
+    let mut out: Vec<GraphEdgeNode> = Vec::new();
+
+    for depth in 1..=max_depth {
+        if frontier.is_empty() || out.len() >= limit {
+            break;
+        }
+
+        let mut hop_rows: Vec<HopEdgeRow> = Vec::new();
+
+        // Indexed forward callees (`idx_edges_caller`)
+        for chunk in frontier.chunks(400) {
+            let ph = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT
+                    e.caller_symbol_id,
+                    e.callee_symbol_id,
+                    callee.name,
+                    callee.qualified_name,
+                    callee.kind,
+                    f.rel_path,
+                    e.line,
+                    e.kind,
+                    e.confidence,
+                    caller.qualified_name
+                 FROM symbol_edges e
+                 JOIN symbols callee ON callee.id = e.callee_symbol_id
+                 JOIN files f ON f.id = callee.file_id
+                 JOIN symbols caller ON caller.id = e.caller_symbol_id
+                 WHERE e.caller_symbol_id IN ({ph})
+                   AND e.callee_symbol_id IS NOT NULL"
+            );
+            let vals: Vec<Value> = chunk.iter().map(|&id| Value::Integer(id)).collect();
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(vals), |row| {
+                let caller_id: i64 = row.get(0)?;
+                let callee_id: i64 = row.get(1)?;
+                let conf_str: String = row.get(8)?;
+                Ok(HopEdgeRow {
+                    caller_id,
+                    callee_id,
+                    node_id: callee_id,
+                    name: row.get(2)?,
+                    qualified_name: row.get(3)?,
+                    kind: row.get(4)?,
+                    file_path: row.get(5)?,
+                    line: row.get(6)?,
+                    edge_kind: row.get(7)?,
+                    confidence: EdgeConfidence::parse(&conf_str),
+                    via_symbol: row.get(9)?,
+                })
+            })?;
+            for r in rows {
+                hop_rows.push(r?);
+            }
+        }
+
+        hop_rows.sort_by(|a, b| {
+            confidence_rank(a.confidence)
+                .cmp(&confidence_rank(b.confidence))
+                .then_with(|| a.file_path.cmp(&b.file_path))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.node_id.cmp(&b.node_id))
+        });
+
+        let mut seen_pairs: HashSet<(i64, i64)> = HashSet::new();
+        let mut next_frontier: Vec<i64> = Vec::new();
+        for row in hop_rows {
+            if !seen_pairs.insert((row.caller_id, row.callee_id)) {
+                continue;
+            }
+            if !visited.insert(row.node_id) {
+                continue;
+            }
+            next_frontier.push(row.node_id);
+            out.push(GraphEdgeNode {
+                depth,
+                symbol_id: row.node_id,
+                name: row.name,
+                qualified_name: row.qualified_name,
+                kind: row.kind,
+                file_path: row.file_path,
+                line: row.line,
+                edge_kind: row.edge_kind,
+                confidence: row.confidence,
+                via_symbol: row.via_symbol,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+
+        frontier = next_frontier;
+    }
+
+    Ok(out)
+}
+
+fn load_root_source_meta(
+    conn: &Connection,
+    root_ids: &[i64],
+) -> Result<Vec<(i64, i64, String, String)>> {
+    let mut out = Vec::new();
+    for chunk in root_ids.chunks(400) {
+        let ph = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT id, source_id, name, qualified_name FROM symbols WHERE id IN ({ph})"
+        );
+        let vals: Vec<Value> = chunk.iter().map(|&id| Value::Integer(id)).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(vals), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        for r in rows {
+            out.push(r?);
         }
     }
     Ok(out)
@@ -725,9 +866,18 @@ where
 // Symbol, File, Edge & Linked Context Helpers
 // ---------------------------------------------------------------------------
 
+fn normalize_dotted_symbol(raw: &str) -> String {
+    if !raw.contains('/') && raw.contains('.') {
+        raw.replace('.', "::")
+    } else {
+        raw.to_string()
+    }
+}
+
 /// Find symbols matching `query` in priority order:
 /// 1) Exact `name` match
-/// 2) Qualified name match (`qualified_name = ?` or `qualified_name LIKE '%::' || ?`, plus case-insensitive exact)
+/// 2) Qualified name match (`qualified_name = ?` or `qualified_name LIKE '%::' || ? ESCAPE '\'`,
+///    supporting dotted `AuthService.verify` -> `AuthService::verify`, plus case-insensitive exact)
 /// 3) Optional FTS5 match on `symbols_fts`
 fn find_matching_symbols(
     conn: &Connection,
@@ -742,17 +892,29 @@ fn find_matching_symbols(
     }
 
     // Tier 1: Exact name match
-    let exact = query_symbols_where(conn, "s.name = ?", vec![Value::Text(q.to_string())], source_id, limit)?;
+    let exact = query_symbols_where(
+        conn,
+        "s.name = ?",
+        vec![Value::Text(q.to_string())],
+        source_id,
+        limit,
+    )?;
     if !exact.is_empty() {
         return Ok(exact);
     }
 
-    // Tier 2: Qualified name match (`exact qualified_name` or `::Container::name` suffix)
-    let suffix_pat = format!("%::{q}");
+    // Tier 2: Qualified name match (`exact qualified_name` or `::Container::name` suffix;
+    // also normalize dotted `AuthService.verify` -> `AuthService::verify`)
+    let dotted_norm = normalize_dotted_symbol(q);
+    let suffix_pat = format!("%::{}", escape_like(&dotted_norm));
     let qualified = query_symbols_where(
         conn,
-        "(s.qualified_name = ? OR s.qualified_name LIKE ?)",
-        vec![Value::Text(q.to_string()), Value::Text(suffix_pat)],
+        "(s.qualified_name = ? OR s.qualified_name = ? OR s.qualified_name LIKE ? ESCAPE '\\')",
+        vec![
+            Value::Text(q.to_string()),
+            Value::Text(dotted_norm),
+            Value::Text(suffix_pat),
+        ],
         source_id,
         limit,
     )?;
@@ -776,7 +938,7 @@ fn find_matching_symbols(
         return Ok(Vec::new());
     }
 
-    // Tier 3: FTS5 search on `symbols_fts` (strict AND over split identifier sub-terms)
+    // Tier 3: FTS5 search on `symbols_fts` (strict AND over split identifier sub-terms, capped at 24 tokens)
     if let Some(fts_query) = build_safe_fts5_query(q) {
         let mut sql = String::from(
             "SELECT
@@ -846,22 +1008,24 @@ fn load_symbols_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<SymbolRecor
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let placeholders = vec!["?"; ids.len()].join(", ");
-    let sql = format!(
-        "SELECT
-            s.id, so.name, f.rel_path, f.lang, s.name, s.qualified_name,
-            s.kind, s.signature, s.doc_comment, s.start_line, s.end_line, s.is_exported
-         FROM symbols s
-         JOIN files f ON f.id = s.file_id
-         JOIN sources so ON so.id = s.source_id
-         WHERE s.id IN ({placeholders})"
-    );
-    let vals: Vec<Value> = ids.iter().map(|&id| Value::Integer(id)).collect();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(vals), map_symbol_record)?;
     let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
+    for chunk in ids.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT
+                s.id, so.name, f.rel_path, f.lang, s.name, s.qualified_name,
+                s.kind, s.signature, s.doc_comment, s.start_line, s.end_line, s.is_exported
+             FROM symbols s
+             JOIN files f ON f.id = s.file_id
+             JOIN sources so ON so.id = s.source_id
+             WHERE s.id IN ({placeholders})"
+        );
+        let vals: Vec<Value> = chunk.iter().map(|&id| Value::Integer(id)).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(vals), map_symbol_record)?;
+        for r in rows {
+            out.push(r?);
+        }
     }
     Ok(out)
 }
@@ -901,7 +1065,7 @@ fn find_matching_files(
         return Ok(Vec::new());
     }
 
-    // 1. Exact rel_path match
+    // 1. Exact rel_path match (uses `idx_files_rel_path` / `UNIQUE(source_id, rel_path)`)
     let mut sql = String::from("SELECT id, rel_path FROM files WHERE rel_path = ?");
     let mut vals = vec![Value::Text(norm.clone())];
     if let Some(sid) = source_id {
@@ -917,10 +1081,11 @@ fn find_matching_files(
         return Ok(out);
     }
 
-    // 2. Suffix path match only if target looks like a path or filename with extension (`/` or `.`)
+    // 2. Escaped suffix path match when target looks like a path or filename with extension (`/` or `.`)
     if norm.contains('/') || norm.contains('.') {
-        let mut sql2 = String::from("SELECT id, rel_path FROM files WHERE rel_path LIKE ?");
-        let mut vals2 = vec![Value::Text(format!("%/{norm}"))];
+        let mut sql2 =
+            String::from("SELECT id, rel_path FROM files WHERE rel_path LIKE ? ESCAPE '\\'");
+        let mut vals2 = vec![Value::Text(format!("%/{}", escape_like(&norm)))];
         if let Some(sid) = source_id {
             sql2.push_str(" AND source_id = ?");
             vals2.push(Value::Integer(sid));
@@ -934,28 +1099,61 @@ fn find_matching_files(
     Ok(out)
 }
 
-fn find_files_referencing_symbols(conn: &Connection, sym_ids: &[i64]) -> Result<Vec<String>> {
-    if sym_ids.is_empty() {
-        return Ok(Vec::new());
+fn find_files_referencing_symbols(
+    conn: &Connection,
+    sym_ids: &[i64],
+    root_symbols: &[SymbolRecord],
+) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    // Indexed lookup via `idx_edges_callee_id`
+    for chunk in sym_ids.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT DISTINCT f.rel_path
+             FROM symbol_edges e
+             JOIN files f ON f.id = e.file_id
+             WHERE e.callee_symbol_id IN ({placeholders})"
+        );
+        let vals: Vec<Value> = chunk.iter().map(|&id| Value::Integer(id)).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(vals), |r| r.get::<_, String>(0))?;
+        for r in rows {
+            let p = r?;
+            if seen.insert(p.clone()) {
+                out.push(p);
+            }
+        }
     }
-    let placeholders = vec!["?"; sym_ids.len()].join(", ");
-    let sql = format!(
-        "SELECT DISTINCT f.rel_path
-         FROM symbols target
-         JOIN symbol_edges e ON (
-            e.callee_symbol_id = target.id
-            OR (e.callee_symbol_id IS NULL AND e.source_id = target.source_id AND e.callee_name = target.name)
-         )
-         JOIN files f ON f.id = e.file_id
-         WHERE target.id IN ({placeholders})"
-    );
-    let vals: Vec<Value> = sym_ids.iter().map(|&id| Value::Integer(id)).collect();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(vals), |r| r.get::<_, String>(0))?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
+
+    // Indexed lookup via `idx_edges_callee_name(source_id, callee_name)` for unresolved `name_match` edges
+    let root_ids: Vec<i64> = root_symbols.iter().map(|s| s.id).collect();
+    let root_meta = load_root_source_meta(conn, &root_ids)?;
+    if !root_meta.is_empty() {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT f.rel_path
+             FROM symbol_edges e
+             JOIN files f ON f.id = e.file_id
+             WHERE e.source_id = ?1
+               AND e.callee_name = ?2
+               AND e.callee_symbol_id IS NULL",
+        )?;
+        let mut seen_src_name: HashSet<(i64, String)> = HashSet::new();
+        for (_, src_id, name, _) in root_meta {
+            if !seen_src_name.insert((src_id, name.clone())) {
+                continue;
+            }
+            let rows = stmt.query_map(params![src_id, name], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                let p = r?;
+                if seen.insert(p.clone()) {
+                    out.push(p);
+                }
+            }
+        }
     }
+
     Ok(out)
 }
 
@@ -1017,19 +1215,31 @@ fn fetch_linked_context(
     let mut name_set: Vec<String> = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::new();
 
+    let mut push_name = |n: String| {
+        if !n.is_empty() && seen_names.insert(n.clone()) {
+            name_set.push(n);
+        }
+    };
+
     let trimmed = raw_query.trim();
-    if !trimmed.is_empty() && seen_names.insert(trimmed.to_string()) {
-        name_set.push(trimmed.to_string());
+    if !trimmed.is_empty() {
+        push_name(trimmed.to_string());
+        let dotted = normalize_dotted_symbol(trimmed);
+        if dotted != trimmed {
+            push_name(dotted);
+        }
     }
     for s in symbols {
-        if seen_names.insert(s.name.clone()) {
-            name_set.push(s.name.clone());
-        }
-        if seen_names.insert(s.qualified_name.clone()) {
-            name_set.push(s.qualified_name.clone());
-        }
-        if seen_names.insert(s.file_path.clone()) {
-            name_set.push(s.file_path.clone());
+        push_name(s.name.clone());
+        push_name(s.qualified_name.clone());
+        push_name(s.file_path.clone());
+        // Also include `Container::name` and `Container.name` forms so dotted `dst_symbol` links match.
+        let parts: Vec<&str> = s.qualified_name.split("::").collect();
+        if parts.len() >= 3 {
+            let short_colon = format!("{}::{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+            let short_dot = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+            push_name(short_colon);
+            push_name(short_dot);
         }
     }
 
@@ -1096,7 +1306,7 @@ fn fetch_linked_context(
         }
     }
 
-    // 2. Linked active facts (linked via `page_id` OR matching subject/object terms)
+    // 2. Linked active facts (linked via `page_id` OR matching subject/object terms with escaped LIKE)
     let mut linked_facts = Vec::new();
     let mut seen_fact_ids: HashSet<i64> = HashSet::new();
 
@@ -1111,8 +1321,11 @@ fn fetch_linked_context(
         }
     }
     for term in name_set.iter().filter(|t| t.len() >= 3).take(12) {
-        let pat = format!("%{}%", term.to_ascii_lowercase());
-        fact_conds.push("(LOWER(fa.subject) LIKE ? OR LOWER(fa.object) LIKE ?)".to_string());
+        let pat = format!("%{}%", escape_like(&term.to_ascii_lowercase()));
+        fact_conds.push(
+            "(LOWER(fa.subject) LIKE ? ESCAPE '\\' OR LOWER(fa.object) LIKE ? ESCAPE '\\')"
+                .to_string(),
+        );
         fact_vals.push(Value::Text(pat.clone()));
         fact_vals.push(Value::Text(pat));
     }
@@ -1128,9 +1341,12 @@ fn fetch_linked_context(
              WHERE fa.status = 'active' AND ({})",
             fact_conds.join(" OR ")
         );
+        // Only global `vault` source (`so.name = 'vault'`) is shared across repo-scoped queries;
+        // never leak facts scoped to another repository's placeholder source!
         if let Some(sid) = source_id {
-            sql.push_str(" AND (fa.source_id = ? OR so.kind = 'vault')");
+            sql.push_str(" AND (fa.source_id = ? OR so.name = ?)");
             fact_vals.push(Value::Integer(sid));
+            fact_vals.push(Value::Text(crate::db::VAULT_SOURCE_NAME.to_string()));
         }
         sql.push_str(" ORDER BY fa.confidence DESC, fa.updated_at DESC LIMIT 30");
 
@@ -1163,7 +1379,7 @@ fn fetch_linked_context(
     Ok((linked_pages, linked_facts))
 }
 
-fn build_safe_fts5_query(raw: &str) -> Option<String> {
+pub(crate) fn build_safe_fts5_query(raw: &str) -> Option<String> {
     let mut tokens: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for raw_part in raw.split(|c: char| !c.is_alphanumeric() && c != '_') {
@@ -1174,7 +1390,11 @@ fn build_safe_fts5_query(raw: &str) -> Option<String> {
         let parts: Vec<&str> = split.split_whitespace().collect();
         // When `split_identifiers` emits `[whole, sub1, sub2, ...]`, drop `whole` so cross-case
         // queries like `verify_token` match `verifyToken` via `"verify" AND "token"`.
-        let sub_slice = if parts.len() > 1 { &parts[1..] } else { &parts[..] };
+        let sub_slice = if parts.len() > 1 {
+            &parts[1..]
+        } else {
+            &parts[..]
+        };
         for tok in sub_slice {
             let clean: String = tok
                 .chars()
@@ -1182,6 +1402,9 @@ fn build_safe_fts5_query(raw: &str) -> Option<String> {
                 .collect();
             if !clean.is_empty() && seen.insert(clean.clone()) {
                 tokens.push(format!("\"{clean}\""));
+                if tokens.len() >= MAX_FTS_TOKENS {
+                    return Some(tokens.join(" AND "));
+                }
             }
         }
     }

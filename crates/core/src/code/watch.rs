@@ -2,6 +2,7 @@ use crate::code::indexer::{git_head_commit, index_specific_paths};
 use crate::code::lang::{is_skipped_dir_name, normalize_rel_path};
 use crate::db::Db;
 use crate::error::{BrainError, Result};
+use crate::text::{now_unix, strip_verbatim_prefix};
 use crate::types::SourceKind;
 use notify::{Event, RecursiveMode, Watcher};
 use rusqlite::params;
@@ -27,12 +28,19 @@ struct RepoSourceRow {
 
 /// Debounced (`5s` per `source_id`) lazy freshness check using `git status --porcelain -uall`
 /// to incrementally re-index only dirty/deleted files in git repositories before `code_*` queries.
+/// Transient errors log a warning and never fail the caller's `code_*` query.
 pub fn ensure_fresh(
     db: &Db,
     source: Option<&str>,
     debounce: &Mutex<HashMap<i64, Instant>>,
 ) -> Result<()> {
-    let repos = load_repo_sources(db, source)?;
+    let repos = match load_repo_sources(db, source) {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!(error = %err, "ensure_fresh failed to load repo sources; skipping");
+            return Ok(());
+        }
+    };
     if repos.is_empty() {
         return Ok(());
     }
@@ -51,21 +59,23 @@ pub fn ensure_fresh(
             guard.insert(repo.id, Instant::now());
         }
 
-        if !repo.root_path.is_dir() {
+        let clean_root = strip_verbatim_prefix(&repo.root_path);
+        if !clean_root.is_dir() {
             continue;
         }
 
-        let Some(mut dirty_paths) = git_dirty_paths(&repo.root_path) else {
+        let Some(mut dirty_paths) = git_dirty_paths(&clean_root) else {
             // Not a git repo or `git` unavailable — skip gracefully.
             continue;
         };
 
         // Also catch files changed by commits since the last recorded `head_commit`.
-        if let Some(current_head) = git_head_commit(&repo.root_path)
+        let current_head = git_head_commit(&clean_root).unwrap_or_default();
+        let head_changed = !current_head.is_empty() && current_head != repo.head_commit;
+        if head_changed
             && !repo.head_commit.is_empty()
-            && current_head != repo.head_commit
             && let Some(committed_diff) =
-                git_diff_between_commits(&repo.root_path, &repo.head_commit, &current_head)
+                git_diff_between_commits(&clean_root, &repo.head_commit, &current_head)
         {
             dirty_paths.extend(committed_diff);
         }
@@ -76,7 +86,30 @@ pub fn ensure_fresh(
                 dirty_count = dirty_paths.len(),
                 "ensure_fresh re-indexing dirty git paths"
             );
-            let _ = index_specific_paths(db, repo.id, &repo.name, &repo.root_path, &dirty_paths)?;
+            if let Err(err) =
+                index_specific_paths(db, repo.id, &repo.name, &clean_root, &dirty_paths)
+            {
+                tracing::warn!(
+                    source = %repo.name,
+                    error = %err,
+                    "ensure_fresh failed to re-index dirty paths; continuing query"
+                );
+            }
+        } else if head_changed {
+            let now = now_unix();
+            if let Err(err) = db.with_write_tx(|tx| {
+                tx.execute(
+                    "UPDATE sources SET head_commit = ?2, last_indexed_at = ?3 WHERE id = ?1",
+                    params![repo.id, current_head, now],
+                )?;
+                Ok(())
+            }) {
+                tracing::warn!(
+                    source = %repo.name,
+                    error = %err,
+                    "ensure_fresh failed to update head_commit; continuing query"
+                );
+            }
         }
     }
 
@@ -115,7 +148,9 @@ pub(crate) fn watch_sources_until(
             tracing::warn!(source = %src.name, path = %src.root_path.display(), "watch path missing, skipping");
             continue;
         }
-        let canon = std::fs::canonicalize(&src.root_path).unwrap_or_else(|_| src.root_path.clone());
+        let canon = std::fs::canonicalize(&src.root_path)
+            .map(|p| strip_verbatim_prefix(&p))
+            .unwrap_or_else(|_| strip_verbatim_prefix(&src.root_path));
         watcher
             .watch(&canon, RecursiveMode::Recursive)
             .map_err(|e| {
@@ -150,8 +185,9 @@ pub(crate) fn watch_sources_until(
             Ok(Ok(event)) => {
                 let mut added_any = false;
                 for p in event.paths {
-                    if !should_ignore_watch_path(&p) {
-                        pending_paths.insert(p);
+                    let clean_p = strip_verbatim_prefix(&p);
+                    if !should_ignore_watch_path(&clean_p) {
+                        pending_paths.insert(clean_p);
                         added_any = true;
                     }
                 }
@@ -205,7 +241,9 @@ fn flush_watch_batch(
         let mut best_match: Option<&RepoSourceRow> = None;
         for src in sources {
             if abs_path.starts_with(&src.root_path)
-                && best_match.is_none_or(|b| src.root_path.as_os_str().len() > b.root_path.as_os_str().len())
+                && best_match.is_none_or(|b| {
+                    src.root_path.as_os_str().len() > b.root_path.as_os_str().len()
+                })
             {
                 best_match = Some(src);
             }
@@ -223,7 +261,10 @@ fn flush_watch_batch(
 
         match src.kind {
             SourceKind::Vault => {
-                if rel_str.ends_with(".md") {
+                if Path::new(&rel_str)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                {
                     vault_dirty = true;
                 }
             }
@@ -300,7 +341,7 @@ fn resolve_watched_sources(
                 id: 0,
                 name: crate::db::VAULT_SOURCE_NAME.to_string(),
                 kind: SourceKind::Vault,
-                root_path: vault_dir.to_path_buf(),
+                root_path: strip_verbatim_prefix(vault_dir),
                 head_commit: String::new(),
             });
         } else {
@@ -317,7 +358,7 @@ fn map_source_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RepoSourceRow> {
         id: row.get(0)?,
         name: row.get(1)?,
         kind: SourceKind::parse(&kind_str),
-        root_path: PathBuf::from(root),
+        root_path: strip_verbatim_prefix(Path::new(&root)),
         head_commit: row.get(4)?,
     })
 }
@@ -325,9 +366,10 @@ fn map_source_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RepoSourceRow> {
 /// Run `git status --porcelain -uall -z` and return all dirty/untracked/deleted/renamed relative paths.
 /// Returns `None` if `root_path` is not a git repository or `git` cannot be executed.
 pub(crate) fn git_dirty_paths(root_path: &Path) -> Option<Vec<String>> {
+    let clean_root = strip_verbatim_prefix(root_path);
     let output = Command::new("git")
         .arg("-C")
-        .arg(root_path)
+        .arg(&clean_root)
         .args(["status", "--porcelain", "-uall", "-z"])
         .output()
         .ok()?;
@@ -365,10 +407,15 @@ pub(crate) fn git_dirty_paths(root_path: &Path) -> Option<Vec<String>> {
     Some(paths)
 }
 
-fn git_diff_between_commits(root_path: &Path, old_head: &str, new_head: &str) -> Option<Vec<String>> {
+fn git_diff_between_commits(
+    root_path: &Path,
+    old_head: &str,
+    new_head: &str,
+) -> Option<Vec<String>> {
+    let clean_root = strip_verbatim_prefix(root_path);
     let output = Command::new("git")
         .arg("-C")
-        .arg(root_path)
+        .arg(&clean_root)
         .args(["diff", "--name-only", "-z", old_head, new_head])
         .output()
         .ok()?;
