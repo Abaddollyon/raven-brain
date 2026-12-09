@@ -1,4 +1,4 @@
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 pub const SCHEMA_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS sources (
@@ -35,10 +35,15 @@ CREATE TABLE IF NOT EXISTS pages (
     tags_json        TEXT NOT NULL DEFAULT '[]',
     frontmatter_json TEXT NOT NULL DEFAULT '{}',
     summary          TEXT NOT NULL DEFAULT '',
-    updated_at       INTEGER NOT NULL
+    updated_at       INTEGER NOT NULL,
+    taint            TEXT NOT NULL DEFAULT 'user' CHECK (taint IN ('user', 'derived', 'external', 'untrusted')),
+    pinned           INTEGER NOT NULL DEFAULT 0,
+    last_accessed_at INTEGER NOT NULL DEFAULT 0,
+    access_count     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_pages_source ON pages(source_id);
 CREATE INDEX IF NOT EXISTS idx_pages_kind ON pages(kind);
+CREATE INDEX IF NOT EXISTS idx_pages_taint ON pages(taint);
 
 CREATE TABLE IF NOT EXISTS chunks (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -98,10 +103,13 @@ CREATE TABLE IF NOT EXISTS facts (
     created_at       INTEGER NOT NULL,
     updated_at       INTEGER NOT NULL,
     last_accessed_at INTEGER NOT NULL,
-    access_count     INTEGER NOT NULL DEFAULT 0
+    access_count     INTEGER NOT NULL DEFAULT 0,
+    taint            TEXT NOT NULL DEFAULT 'user' CHECK (taint IN ('user', 'derived', 'external', 'untrusted')),
+    pinned           INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_facts_lookup ON facts(source_id, subject, predicate, status);
 CREATE INDEX IF NOT EXISTS idx_facts_status ON facts(status);
+CREATE INDEX IF NOT EXISTS idx_facts_taint ON facts(taint);
 
 CREATE TABLE IF NOT EXISTS symbols (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,

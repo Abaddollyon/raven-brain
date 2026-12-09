@@ -82,6 +82,38 @@ pub fn recency_boost(updated_at: i64, now: i64) -> f64 {
     (MAX_RECENCY_BOOST * (-age_days / RECENCY_TAU_DAYS).exp()).clamp(0.0, MAX_RECENCY_BOOST)
 }
 
+/// Configurable exponential freshness decay using `max(updated_at, last_accessed_at)`.
+///
+/// - Pinned/evergreen items (`pinned == true`) bypass decay and retain full `max_boost`.
+/// - Setting `half_life_days <= 0.0` disables freshness decay (returns `0.0`).
+/// - Otherwise computes `max_boost * exp(-ln(2) * age_days / half_life_days)`.
+pub fn freshness_boost(
+    updated_at: i64,
+    last_accessed_at: i64,
+    now: i64,
+    pinned: bool,
+    half_life_days: f64,
+    max_boost: f64,
+) -> f64 {
+    if !max_boost.is_finite() || max_boost <= 0.0 {
+        return 0.0;
+    }
+    if pinned {
+        return max_boost;
+    }
+    if !half_life_days.is_finite() || half_life_days <= 0.0 {
+        return 0.0;
+    }
+    let effective_ts = updated_at.max(last_accessed_at);
+    if effective_ts <= 0 {
+        return 0.0;
+    }
+    let age_secs = (now - effective_ts).max(0) as f64;
+    let age_days = age_secs / 86_400.0;
+    let decay = (-std::f64::consts::LN_2 * age_days / half_life_days).exp();
+    (max_boost * decay).clamp(0.0, max_boost)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,5 +144,21 @@ mod tests {
         assert!((at_90d - MAX_RECENCY_BOOST / std::f64::consts::E).abs() < 1e-9);
         assert!(recency_boost(now - 1000 * 86_400, now) >= 0.0);
         assert_eq!(recency_boost(0, now), 0.0);
+    }
+
+    #[test]
+    fn exponential_freshness_decay_respects_half_life_pin_and_disable() {
+        let now = 1_800_000_000_i64;
+        // Exact half-life (14d) yields 50% of max_boost.
+        let at_half = freshness_boost(now - 14 * 86_400, 0, now, false, 14.0, 0.20);
+        assert!((at_half - 0.10).abs() < 1e-9);
+        // Recent access refreshes freshness even if updated_at is old.
+        let accessed = freshness_boost(now - 90 * 86_400, now, now, false, 14.0, 0.20);
+        assert!((accessed - 0.20).abs() < 1e-9);
+        // Pinned evergreen item bypasses decay completely.
+        let pinned = freshness_boost(now - 365 * 86_400, 0, now, true, 14.0, 0.20);
+        assert!((pinned - 0.20).abs() < 1e-9);
+        // half_life_days == 0.0 disables decay.
+        assert_eq!(freshness_boost(now, now, now, false, 0.0, 0.20), 0.0);
     }
 }

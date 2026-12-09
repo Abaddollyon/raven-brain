@@ -32,6 +32,9 @@ pub enum BrainError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
+    #[error("admission rejected (score={score:.2}): {reason}")]
+    AdmissionRejected { score: f64, reason: String },
+
     #[error("embedding error: {0}")]
     Embedding(String),
 

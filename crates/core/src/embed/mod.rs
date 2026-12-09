@@ -676,6 +676,7 @@ mod tests {
                 tags: vec![],
                 source: None,
                 summary: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -690,6 +691,7 @@ mod tests {
                 source: None,
                 page_slug: None,
                 confidence: Some(1.0),
+                ..Default::default()
             },
         )
         .unwrap();

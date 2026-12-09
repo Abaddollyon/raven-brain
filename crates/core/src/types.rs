@@ -91,6 +91,116 @@ impl FactStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TaintLevel {
+    /// Directly authored or explicitly confirmed by the user.
+    #[default]
+    User,
+    /// Synthesized or summarized internally from trusted user/repo sources.
+    Derived,
+    /// Synced from an external integration (calendar, email, issue tracker, API).
+    External,
+    /// Ingested from untrusted web pages, PDFs, scrapes, or third-party documents.
+    Untrusted,
+}
+
+impl TaintLevel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Derived => "derived",
+            Self::External => "external",
+            Self::Untrusted => "untrusted",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "derived" | "summary" | "synthesized" => Self::Derived,
+            "external" | "sync" | "external_sync" | "api" => Self::External,
+            "untrusted" | "web" | "pdf" | "scrape" | "web_untrusted" | "pdf_untrusted" => {
+                Self::Untrusted
+            }
+            _ => Self::User,
+        }
+    }
+
+    pub fn is_untrusted(&self) -> bool {
+        matches!(self, Self::Untrusted)
+    }
+
+    /// Infer provenance taint when the caller omitted an explicit `taint` label.
+    pub fn infer(explicit: Option<Self>, source: Option<&str>, tags: &[String]) -> Self {
+        if let Some(level) = explicit {
+            return level;
+        }
+        if tags.iter().any(|t| {
+            let l = t.trim().to_ascii_lowercase();
+            matches!(
+                l.as_str(),
+                "untrusted" | "pdf" | "web" | "scrape" | "xray" | "pdf-xray" | "buy-check"
+            ) || l.starts_with("untrusted")
+        }) {
+            return Self::Untrusted;
+        }
+        if tags.iter().any(|t| {
+            let l = t.trim().to_ascii_lowercase();
+            matches!(l.as_str(), "external" | "external-sync" | "imported")
+        }) {
+            return Self::External;
+        }
+        if let Some(src) = source.map(|s| s.trim().to_ascii_lowercase()) {
+            if src.starts_with("web")
+                || src.starts_with("pdf")
+                || src.starts_with("scrape")
+                || src.starts_with("untrusted")
+            {
+                return Self::Untrusted;
+            }
+            if src.starts_with("external") || src.starts_with("sync") || src.starts_with("import") {
+                return Self::External;
+            }
+        }
+        Self::User
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionMode {
+    Off,
+    #[default]
+    Warn,
+    Enforce,
+}
+
+impl AdmissionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Warn => "warn",
+            Self::Enforce => "enforce",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "disabled" | "none" => Self::Off,
+            "enforce" | "strict" | "block" => Self::Enforce,
+            _ => Self::Warn,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdmissionVerdict {
+    pub admitted: bool,
+    pub score: f64,
+    pub mode: AdmissionMode,
+    pub reasons: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeConfidence {
@@ -124,7 +234,7 @@ impl EdgeConfidence {
 // Knowledge & Vault DTOs
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PutPageParams {
     pub slug: String,
     pub title: String,
@@ -135,6 +245,14 @@ pub struct PutPageParams {
     pub tags: Vec<String>,
     pub source: Option<String>,
     pub summary: Option<String>,
+    #[serde(default)]
+    pub taint: Option<TaintLevel>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub admission_mode: Option<AdmissionMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +266,14 @@ pub struct PageSummary {
     pub summary: String,
     pub rel_path: String,
     pub updated_at: i64,
+    #[serde(default)]
+    pub taint: TaintLevel,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub access_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<AdmissionVerdict>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,6 +303,10 @@ pub struct ListPagesParams {
     pub kind: Option<PageKind>,
     pub tag: Option<String>,
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub taint: Option<TaintLevel>,
+    #[serde(default)]
+    pub exclude_untrusted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,7 +321,7 @@ pub struct BacklinksResponse {
 // Facts (remember / recall / forget)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RememberParams {
     pub subject: String,
     pub predicate: String,
@@ -200,6 +330,14 @@ pub struct RememberParams {
     pub source: Option<String>,
     pub page_slug: Option<String>,
     pub confidence: Option<f64>,
+    #[serde(default)]
+    pub taint: Option<TaintLevel>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub admission_mode: Option<AdmissionMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,21 +354,33 @@ pub struct FactRecord {
     pub created_at: i64,
     pub updated_at: i64,
     pub access_count: i64,
+    #[serde(default)]
+    pub taint: TaintLevel,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RememberResult {
     pub fact: FactRecord,
     pub superseded_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<AdmissionVerdict>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RecallParams {
     pub query: String,
     pub source: Option<String>,
     #[serde(default)]
     pub include_superseded: bool,
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub exclude_untrusted: bool,
+    #[serde(default)]
+    pub taint: Option<TaintLevel>,
+    #[serde(default)]
+    pub half_life_days: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -258,7 +408,7 @@ pub struct ForgetResult {
 // Search
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SearchParams {
     pub query: String,
     pub source: Option<String>,
@@ -266,6 +416,12 @@ pub struct SearchParams {
     pub lang: Option<String>,
     pub limit: Option<usize>,
     pub snippet_chars: Option<usize>,
+    #[serde(default)]
+    pub exclude_untrusted: bool,
+    #[serde(default)]
+    pub taint: Option<TaintLevel>,
+    #[serde(default)]
+    pub half_life_days: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,6 +436,10 @@ pub struct SearchHit {
     pub snippet: String,
     pub score: f64,
     pub signals: Vec<String>,
+    #[serde(default)]
+    pub taint: TaintLevel,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

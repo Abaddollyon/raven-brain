@@ -7,8 +7,8 @@ use crate::embed::{build_embedder, has_embeddings_on, vector_search_on};
 use crate::error::Result;
 use crate::search::query::{ParsedSearchQuery, normalize_lang_filter, parse_search_query};
 use crate::search::rank::{
-    ACTIVE_FACT_BOOST, DECISION_BOOST, EXPORTED_SYMBOL_BOOST, graph_proximity_boost,
-    normalized_rrf, recency_boost,
+    ACTIVE_FACT_BOOST, DECISION_BOOST, EXPORTED_SYMBOL_BOOST, freshness_boost,
+    graph_proximity_boost, normalized_rrf,
 };
 use crate::text::{centered_snippet, now_unix, split_identifiers};
 use crate::types::*;
@@ -105,6 +105,9 @@ struct Candidate {
     is_exported: bool,
     fact_confidence: Option<f64>,
     updated_at: i64,
+    last_accessed_at: i64,
+    taint: TaintLevel,
+    pinned: bool,
     bm25_norm: Option<f64>,
     lex_rank: Option<usize>,
     vec_rank: Option<usize>,
@@ -336,9 +339,22 @@ pub fn search(db: &Db, config: &BrainConfig, params: SearchParams) -> Result<Sea
 
     let hybrid = mode == "hybrid";
     let now = now_unix();
+    let half_life_days = params
+        .half_life_days
+        .unwrap_or(config.search.freshness_half_life_days);
+    let max_freshness = config.search.freshness_weight.clamp(0.0, 0.5);
     let mut scored_hits: Vec<SearchHit> = Vec::with_capacity(candidates.len());
 
     for cand in candidates.into_values() {
+        if params.exclude_untrusted && cand.taint.is_untrusted() {
+            continue;
+        }
+        if let Some(want_taint) = params.taint
+            && cand.taint != want_taint
+        {
+            continue;
+        }
+
         let base_score = normalized_rrf(cand.lex_rank, cand.vec_rank, hybrid);
         let mut signals = Vec::new();
         if cand.lex_rank.is_some() {
@@ -370,8 +386,21 @@ pub fn search(db: &Db, config: &BrainConfig, params: SearchParams) -> Result<Sea
             priority_boost += EXPORTED_SYMBOL_BOOST;
             signals.push("exported".to_string());
         }
+        if cand.pinned {
+            signals.push("pinned".to_string());
+        }
+        if cand.taint != TaintLevel::User {
+            signals.push(format!("taint:{}", cand.taint.as_str()));
+        }
 
-        let r_boost = recency_boost(cand.updated_at, now);
+        let r_boost = freshness_boost(
+            cand.updated_at,
+            cand.last_accessed_at,
+            now,
+            cand.pinned,
+            half_life_days,
+            max_freshness,
+        );
         if r_boost > 0.01 {
             signals.push("recent".to_string());
         }
@@ -390,6 +419,8 @@ pub fn search(db: &Db, config: &BrainConfig, params: SearchParams) -> Result<Sea
             snippet,
             score: final_score,
             signals,
+            taint: cand.taint,
+            pinned: cand.pinned,
         });
     }
 
@@ -538,6 +569,9 @@ fn run_chunks_fts(
             c.id, s.name, c.title, c.heading_path, COALESCE(f.rel_path, ''),
             p.slug, c.start_line, c.content, c.page_id, p.kind,
             COALESCE(p.updated_at, f.indexed_at, 0),
+            COALESCE(p.last_accessed_at, 0),
+            COALESCE(p.taint, 'user'),
+            COALESCE(p.pinned, 0),
             bm25(chunks_fts, 4.0, 2.5, 1.0, 2.0) AS rank_score
          FROM chunks_fts
          JOIN chunks c ON c.id = chunks_fts.rowid
@@ -577,7 +611,10 @@ fn run_chunks_fts(
         let page_id: Option<i64> = r.get(8)?;
         let page_kind: Option<String> = r.get(9)?;
         let updated_at: i64 = r.get(10)?;
-        let raw_bm25: f64 = r.get(11)?;
+        let last_accessed_at: i64 = r.get(11)?;
+        let taint_str: String = r.get(12)?;
+        let pinned_int: i64 = r.get(13)?;
+        let raw_bm25: f64 = r.get(14)?;
 
         let title = if heading.is_empty() {
             title_raw
@@ -604,6 +641,9 @@ fn run_chunks_fts(
             is_exported: false,
             fact_confidence: None,
             updated_at,
+            last_accessed_at,
+            taint: TaintLevel::parse(&taint_str),
+            pinned: pinned_int != 0,
             bm25_norm: Some(norm),
             lex_rank: None,
             vec_rank: None,
@@ -729,6 +769,9 @@ fn run_symbols_fts(
             is_exported: is_exported != 0,
             fact_confidence: None,
             updated_at: indexed_at,
+            last_accessed_at: 0,
+            taint: TaintLevel::User,
+            pinned: false,
             bm25_norm: Some(norm),
             lex_rank: None,
             vec_rank: None,
@@ -751,7 +794,7 @@ fn query_facts_lexical(
 ) -> Result<Vec<Candidate>> {
     let mut sql = String::from(
         "SELECT f.id, s.name, f.page_id, p.slug, f.subject, f.predicate, f.object, f.rationale,
-                f.confidence, f.updated_at
+                f.confidence, f.updated_at, f.last_accessed_at, f.taint, f.pinned
          FROM facts f
          JOIN sources s ON s.id = f.source_id
          LEFT JOIN pages p ON p.id = f.page_id
@@ -777,6 +820,9 @@ fn query_facts_lexical(
             r.get::<_, String>(7)?,
             r.get::<_, f64>(8)?,
             r.get::<_, i64>(9)?,
+            r.get::<_, i64>(10)?,
+            r.get::<_, String>(11)?,
+            r.get::<_, i64>(12)?,
         ))
     })?;
 
@@ -794,7 +840,21 @@ fn query_facts_lexical(
     };
 
     for r in rows {
-        let (id, source, page_id, slug, subj, pred, obj, rat, conf, updated_at) = r?;
+        let (
+            id,
+            source,
+            page_id,
+            slug,
+            subj,
+            pred,
+            obj,
+            rat,
+            conf,
+            updated_at,
+            last_accessed_at,
+            taint_str,
+            pinned_int,
+        ) = r?;
         let combined = format!("{subj} {pred} {obj} {rat}");
         let searchable = format!(
             "{} {}",
@@ -831,6 +891,9 @@ fn query_facts_lexical(
             is_exported: false,
             fact_confidence: Some(conf),
             updated_at,
+            last_accessed_at,
+            taint: TaintLevel::parse(&taint_str),
+            pinned: pinned_int != 0,
             bm25_norm: Some(coverage * 1.2 * conf.clamp(0.1, 1.0)),
             lex_rank: None,
             vec_rank: None,
@@ -864,7 +927,10 @@ fn hydrate_vector_candidate(
                     "SELECT
                         c.id, c.source_id, s.name, c.title, c.heading_path, COALESCE(f.rel_path, ''),
                         COALESCE(f.lang, ''), p.slug, c.start_line, c.content, c.page_id, p.kind,
-                        COALESCE(p.updated_at, f.indexed_at, 0)
+                        COALESCE(p.updated_at, f.indexed_at, 0),
+                        COALESCE(p.last_accessed_at, 0),
+                        COALESCE(p.taint, 'user'),
+                        COALESCE(p.pinned, 0)
                      FROM chunks c
                      JOIN sources s ON s.id = c.source_id
                      LEFT JOIN pages p ON p.id = c.page_id
@@ -886,6 +952,9 @@ fn hydrate_vector_candidate(
                             r.get::<_, Option<i64>>(10)?,
                             r.get::<_, Option<String>>(11)?,
                             r.get::<_, i64>(12)?,
+                            r.get::<_, i64>(13)?,
+                            r.get::<_, String>(14)?,
+                            r.get::<_, i64>(15)?,
                         ))
                     },
                 )
@@ -904,6 +973,9 @@ fn hydrate_vector_candidate(
                 page_id,
                 page_kind,
                 updated_at,
+                last_accessed_at,
+                taint_str,
+                pinned_int,
             )) = row
             else {
                 return Ok(None);
@@ -942,6 +1014,9 @@ fn hydrate_vector_candidate(
                 is_exported: false,
                 fact_confidence: None,
                 updated_at,
+                last_accessed_at,
+                taint: TaintLevel::parse(&taint_str),
+                pinned: pinned_int != 0,
                 bm25_norm: None,
                 lex_rank: None,
                 vec_rank: None,
@@ -1038,6 +1113,9 @@ fn hydrate_vector_candidate(
                 is_exported: is_exported != 0,
                 fact_confidence: None,
                 updated_at: indexed_at,
+                last_accessed_at: 0,
+                taint: TaintLevel::User,
+                pinned: false,
                 bm25_norm: None,
                 lex_rank: None,
                 vec_rank: None,
@@ -1052,7 +1130,8 @@ fn hydrate_vector_candidate(
             let row = conn
                 .query_row(
                     "SELECT f.id, f.source_id, s.name, f.page_id, p.slug, f.subject, f.predicate,
-                            f.object, f.rationale, f.confidence, f.updated_at
+                            f.object, f.rationale, f.confidence, f.updated_at, f.last_accessed_at,
+                            f.taint, f.pinned
                      FROM facts f
                      JOIN sources s ON s.id = f.source_id
                      LEFT JOIN pages p ON p.id = f.page_id
@@ -1071,6 +1150,9 @@ fn hydrate_vector_candidate(
                             r.get::<_, String>(8)?,
                             r.get::<_, f64>(9)?,
                             r.get::<_, i64>(10)?,
+                            r.get::<_, i64>(11)?,
+                            r.get::<_, String>(12)?,
+                            r.get::<_, i64>(13)?,
                         ))
                     },
                 )
@@ -1087,6 +1169,9 @@ fn hydrate_vector_candidate(
                 rat,
                 conf,
                 updated_at,
+                last_accessed_at,
+                taint_str,
+                pinned_int,
             )) = row
             else {
                 return Ok(None);
@@ -1116,6 +1201,9 @@ fn hydrate_vector_candidate(
                 is_exported: false,
                 fact_confidence: Some(conf),
                 updated_at,
+                last_accessed_at,
+                taint: TaintLevel::parse(&taint_str),
+                pinned: pinned_int != 0,
                 bm25_norm: None,
                 lex_rank: None,
                 vec_rank: None,
@@ -1177,6 +1265,7 @@ mod tests {
                 tags: vec![],
                 source: None,
                 summary: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1191,6 +1280,7 @@ mod tests {
                 tags: vec!["gateway".into()],
                 source: None,
                 summary: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1206,6 +1296,7 @@ mod tests {
                 tags: vec![],
                 source: None,
                 summary: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1239,6 +1330,7 @@ mod tests {
                 lang: None,
                 limit: Some(5),
                 snippet_chars: Some(200),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1259,6 +1351,7 @@ mod tests {
                 lang: None,
                 limit: Some(5),
                 snippet_chars: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1274,6 +1367,7 @@ mod tests {
                 lang: None,
                 limit: Some(5),
                 snippet_chars: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1290,6 +1384,7 @@ mod tests {
                 lang: None,
                 limit: Some(5),
                 snippet_chars: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1319,6 +1414,7 @@ mod tests {
                 tags: vec![],
                 source: None,
                 summary: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1333,6 +1429,7 @@ mod tests {
                 source: None,
                 page_slug: None,
                 confidence: Some(1.0),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1397,6 +1494,7 @@ mod tests {
                 lang: None,
                 limit: Some(5),
                 snippet_chars: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1431,6 +1529,7 @@ mod tests {
                 tags: vec![],
                 source: None,
                 summary: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1446,6 +1545,7 @@ mod tests {
                 source: None,
                 page_slug: None,
                 confidence: Some(1.0),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1461,6 +1561,7 @@ mod tests {
                 source: None,
                 page_slug: None,
                 confidence: Some(1.0),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1476,6 +1577,7 @@ mod tests {
                 source: None,
                 page_slug: None,
                 confidence: Some(1.0),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1501,6 +1603,7 @@ mod tests {
                 lang: None,
                 limit: Some(5),
                 snippet_chars: Some(140),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1519,6 +1622,7 @@ mod tests {
                 lang: None,
                 limit: Some(5),
                 snippet_chars: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1534,6 +1638,7 @@ mod tests {
                 lang: None,
                 limit: Some(5),
                 snippet_chars: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1549,6 +1654,7 @@ mod tests {
                 lang: None,
                 limit: Some(5),
                 snippet_chars: None,
+                ..Default::default()
             },
         )
         .unwrap();

@@ -130,8 +130,12 @@ impl Db {
                     Ok(tx) => {
                         let current: i64 =
                             tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-                        if current < schema::SCHEMA_VERSION {
+                        if current < 1 {
                             tx.execute_batch(schema::SCHEMA_V1_SQL)?;
+                        } else if current < 2 {
+                            migrate_v1_to_v2(&tx)?;
+                        }
+                        if current < schema::SCHEMA_VERSION {
                             tx.pragma_update(None, "user_version", schema::SCHEMA_VERSION)?;
                         }
                         tx.commit()?;
@@ -293,10 +297,160 @@ fn sleep_backoff(attempt: usize) {
     thread::sleep(Duration::from_millis(base_ms + jitter_ms));
 }
 
+fn table_has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Idempotent v1 -> v2 schema upgrade adding security taint labels, evergreen
+/// pinning, and page access recency columns without losing existing rows.
+fn migrate_v1_to_v2(tx: &Transaction<'_>) -> Result<()> {
+    if !table_has_column(tx, "pages", "taint")? {
+        tx.execute(
+            "ALTER TABLE pages ADD COLUMN taint TEXT NOT NULL DEFAULT 'user' CHECK (taint IN ('user', 'derived', 'external', 'untrusted'))",
+            [],
+        )?;
+    }
+    if !table_has_column(tx, "pages", "pinned")? {
+        tx.execute(
+            "ALTER TABLE pages ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !table_has_column(tx, "pages", "last_accessed_at")? {
+        tx.execute(
+            "ALTER TABLE pages ADD COLUMN last_accessed_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !table_has_column(tx, "pages", "access_count")? {
+        tx.execute(
+            "ALTER TABLE pages ADD COLUMN access_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !table_has_column(tx, "facts", "taint")? {
+        tx.execute(
+            "ALTER TABLE facts ADD COLUMN taint TEXT NOT NULL DEFAULT 'user' CHECK (taint IN ('user', 'derived', 'external', 'untrusted'))",
+            [],
+        )?;
+    }
+    if !table_has_column(tx, "facts", "pinned")? {
+        tx.execute(
+            "ALTER TABLE facts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_pages_taint ON pages(taint);
+         CREATE INDEX IF NOT EXISTS idx_facts_taint ON facts(taint);",
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn migrates_existing_v1_database_to_v2_preserving_data() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("legacy-v1.db");
+        let vault = tmp.path().join("vault");
+        fs::create_dir_all(&vault).unwrap();
+
+        // Manually construct a genuine v1 database missing v2 columns.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sources (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    kind TEXT NOT NULL,
+                    root_path TEXT NOT NULL,
+                    head_commit TEXT NOT NULL DEFAULT '',
+                    last_indexed_at INTEGER NOT NULL DEFAULT 0,
+                    config_json TEXT NOT NULL DEFAULT '{}'
+                 );
+                 CREATE TABLE files (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_id INTEGER NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    blake3 TEXT NOT NULL,
+                    mtime_ns INTEGER NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    lang TEXT NOT NULL DEFAULT '',
+                    indexed_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE pages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    slug TEXT NOT NULL UNIQUE,
+                    source_id INTEGER NOT NULL,
+                    file_id INTEGER,
+                    title TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'note',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    frontmatter_json TEXT NOT NULL DEFAULT '{}',
+                    summary TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE facts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_id INTEGER NOT NULL,
+                    page_id INTEGER,
+                    subject TEXT NOT NULL,
+                    predicate TEXT NOT NULL,
+                    object TEXT NOT NULL,
+                    rationale TEXT NOT NULL DEFAULT '',
+                    confidence REAL NOT NULL DEFAULT 1.0,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    last_accessed_at INTEGER NOT NULL,
+                    access_count INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO sources(name, kind, root_path) VALUES ('vault', 'vault', '/tmp/v');
+                 INSERT INTO pages(slug, source_id, title, updated_at) VALUES ('old/note', 1, 'Legacy Note', 1700000000);
+                 INSERT INTO facts(source_id, subject, predicate, object, created_at, updated_at, last_accessed_at)
+                   VALUES (1, 'db', 'engine', 'sqlite', 1700000000, 1700000000, 1700000000);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(db_path, &vault).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 2);
+
+        let conn = db.connect().unwrap();
+        let (taint, pinned, accesses): (String, i64, i64) = conn
+            .query_row(
+                "SELECT taint, pinned, access_count FROM pages WHERE slug = 'old/note'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(taint, "user");
+        assert_eq!(pinned, 0);
+        assert_eq!(accesses, 0);
+
+        let (ftaint, fpinned): (String, i64) = conn
+            .query_row(
+                "SELECT taint, pinned FROM facts WHERE subject = 'db'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(ftaint, "user");
+        assert_eq!(fpinned, 0);
+    }
 
     #[test]
     fn opens_wal_and_migrates_idempotently() {

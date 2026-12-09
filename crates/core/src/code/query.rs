@@ -1334,7 +1334,8 @@ fn fetch_linked_context(
         let mut sql = format!(
             "SELECT
                 fa.id, so.name, p.slug, fa.subject, fa.predicate, fa.object,
-                fa.rationale, fa.confidence, fa.status, fa.created_at, fa.updated_at, fa.access_count
+                fa.rationale, fa.confidence, fa.status, fa.created_at, fa.updated_at, fa.access_count,
+                fa.taint, fa.pinned
              FROM facts fa
              JOIN sources so ON so.id = fa.source_id
              LEFT JOIN pages p ON p.id = fa.page_id
@@ -1351,23 +1352,7 @@ fn fetch_linked_context(
         sql.push_str(" ORDER BY fa.confidence DESC, fa.updated_at DESC LIMIT 30");
 
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(fact_vals), |row| {
-            let status_str: String = row.get(8)?;
-            Ok(FactRecord {
-                id: row.get(0)?,
-                source: row.get(1)?,
-                page_slug: row.get(2)?,
-                subject: row.get(3)?,
-                predicate: row.get(4)?,
-                object: row.get(5)?,
-                rationale: row.get(6)?,
-                confidence: row.get(7)?,
-                status: FactStatus::parse(&status_str),
-                created_at: row.get(9)?,
-                updated_at: row.get(10)?,
-                access_count: row.get(11)?,
-            })
-        })?;
+        let rows = stmt.query_map(params_from_iter(fact_vals), crate::vault::map_fact_row)?;
         for r in rows {
             let f = r?;
             if seen_fact_ids.insert(f.id) {

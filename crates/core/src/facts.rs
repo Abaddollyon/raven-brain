@@ -1,7 +1,9 @@
+use crate::admission::{evaluate_fact, normalized_token_set, token_jaccard};
 use crate::config::BrainConfig;
 use crate::db::{Db, VAULT_SOURCE_NAME};
 use crate::error::{BrainError, Result};
 use crate::search;
+use crate::search::rank::freshness_boost;
 use crate::text::{
     normalize_slug, now_unix, split_identifiers, strip_verbatim_prefix, validate_source_segment,
 };
@@ -32,6 +34,10 @@ enum FactJournalEntry {
         rationale: String,
         #[serde(default = "default_confidence")]
         confidence: f64,
+        #[serde(default)]
+        taint: TaintLevel,
+        #[serde(default)]
+        pinned: bool,
         ts: i64,
     },
     Forget {
@@ -101,12 +107,23 @@ fn resolve_page_id_in_tx(tx: &Transaction<'_>, slug: Option<&str>) -> Result<Opt
     Ok(id)
 }
 
-/// Persist a structured fact `(subject, predicate, object)`.
+/// Persist a structured fact `(subject, predicate, object)` using default config.
+pub fn remember(db: &Db, vault_dir: &Path, params: RememberParams) -> Result<RememberResult> {
+    let cfg = BrainConfig::default();
+    remember_with_config(db, vault_dir, &cfg, params)
+}
+
+/// Persist a structured fact `(subject, predicate, object)` with taint, pinning, and optional admission filtering.
 ///
 /// Marks any conflicting active facts matching `(source_id, subject, predicate)` with a different
 /// `object` as `superseded`, and appends an fsynced JSONL record to `vault/facts.jsonl` inside
 /// the `BEGIN IMMEDIATE` write transaction so DB commit order and journal order stay serialized.
-pub fn remember(db: &Db, vault_dir: &Path, params: RememberParams) -> Result<RememberResult> {
+pub fn remember_with_config(
+    db: &Db,
+    vault_dir: &Path,
+    config: &BrainConfig,
+    params: RememberParams,
+) -> Result<RememberResult> {
     let subject = params.subject.trim().to_string();
     let predicate = params.predicate.trim().to_string();
     let object = params.object.trim().to_string();
@@ -145,6 +162,39 @@ pub fn remember(db: &Db, vault_dir: &Path, params: RememberParams) -> Result<Rem
         Some(raw) => Some(normalize_slug(raw)?),
         None => None,
     };
+    let taint = TaintLevel::infer(params.taint, Some(&source_name), &[]);
+    let pinned = params.pinned;
+
+    // Optional ingest admission gate (runs before taking write lock).
+    let effective_mode = params.admission_mode.unwrap_or(config.admission.mode);
+    let near_duplicate = if !params.force && effective_mode != AdmissionMode::Off {
+        has_near_duplicate_fact(db, &source_name, &subject, &predicate, &object)?
+    } else {
+        false
+    };
+    let verdict = evaluate_fact(
+        &subject,
+        &predicate,
+        &object,
+        &rationale,
+        taint,
+        pinned,
+        near_duplicate,
+        &config.admission,
+        params.admission_mode,
+        params.force,
+    );
+    if verdict.mode == AdmissionMode::Enforce && !verdict.admitted {
+        let reason = if verdict.reasons.is_empty() {
+            "below admission signal threshold".to_string()
+        } else {
+            verdict.reasons.join(", ")
+        };
+        return Err(BrainError::AdmissionRejected {
+            score: verdict.score,
+            reason,
+        });
+    }
 
     let now = now_unix();
 
@@ -185,6 +235,7 @@ pub fn remember(db: &Db, vault_dir: &Path, params: RememberParams) -> Result<Rem
             }
         }
 
+        let pinned_int = if pinned { 1i64 } else { 0i64 };
         let (fact_id, created_at, access_count) =
             if let Some((eid, created, accesses)) = exact_match {
                 tx.execute(
@@ -192,15 +243,25 @@ pub fn remember(db: &Db, vault_dir: &Path, params: RememberParams) -> Result<Rem
                      SET page_id = COALESCE(?2, page_id),
                          rationale = ?3,
                          confidence = ?4,
-                         updated_at = ?5
+                         updated_at = ?5,
+                         taint = ?6,
+                         pinned = ?7
                      WHERE id = ?1",
-                    params![eid, page_id, rationale, confidence, now],
+                    params![
+                        eid,
+                        page_id,
+                        rationale,
+                        confidence,
+                        now,
+                        taint.as_str(),
+                        pinned_int
+                    ],
                 )?;
                 (eid, created, accesses)
             } else {
                 tx.execute(
-                    "INSERT INTO facts(source_id, page_id, subject, predicate, object, rationale, confidence, status, created_at, updated_at, last_accessed_at, access_count)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?8, ?8, 0)",
+                    "INSERT INTO facts(source_id, page_id, subject, predicate, object, rationale, confidence, status, created_at, updated_at, last_accessed_at, access_count, taint, pinned)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?8, ?8, 0, ?9, ?10)",
                     params![
                         source_id,
                         page_id,
@@ -209,7 +270,9 @@ pub fn remember(db: &Db, vault_dir: &Path, params: RememberParams) -> Result<Rem
                         object,
                         rationale,
                         confidence,
-                        now
+                        now,
+                        taint.as_str(),
+                        pinned_int
                     ],
                 )?;
                 (tx.last_insert_rowid(), now, 0i64)
@@ -243,6 +306,8 @@ pub fn remember(db: &Db, vault_dir: &Path, params: RememberParams) -> Result<Rem
             created_at,
             updated_at: now,
             access_count,
+            taint,
+            pinned,
         };
 
         // Append + fsync journal INSIDE the BEGIN IMMEDIATE tx so DB and journal share lock order.
@@ -257,6 +322,8 @@ pub fn remember(db: &Db, vault_dir: &Path, params: RememberParams) -> Result<Rem
                 object: fact.object.clone(),
                 rationale: fact.rationale.clone(),
                 confidence: fact.confidence,
+                taint: fact.taint,
+                pinned: fact.pinned,
                 ts: now,
             },
         )?;
@@ -267,7 +334,59 @@ pub fn remember(db: &Db, vault_dir: &Path, params: RememberParams) -> Result<Rem
     Ok(RememberResult {
         fact,
         superseded_ids,
+        admission: if verdict.mode == AdmissionMode::Off {
+            None
+        } else {
+            Some(verdict)
+        },
     })
+}
+
+fn has_near_duplicate_fact(
+    db: &Db,
+    source_name: &str,
+    subject: &str,
+    predicate: &str,
+    object: &str,
+) -> Result<bool> {
+    let conn = db.connect()?;
+    let Some(source_id) = Db::resolve_source_id(&conn, source_name)? else {
+        return Ok(false);
+    };
+    let incoming_tokens = normalized_token_set(&format!("{subject} {predicate} {object}"));
+    if incoming_tokens.len() < 3 {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT subject, predicate, object
+         FROM facts
+         WHERE source_id = ?1 AND status = 'active'
+         ORDER BY updated_at DESC
+         LIMIT 50",
+    )?;
+    let rows = stmt.query_map(params![source_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (s, p, o) = row?;
+        // Updating the same (subject, predicate) with a new object is a legitimate supersession,
+        // not duplicate spam! Only flag exact triple matches or distinct near-duplicate triples.
+        if s.eq_ignore_ascii_case(subject)
+            && p.eq_ignore_ascii_case(predicate)
+            && !o.eq_ignore_ascii_case(object)
+        {
+            continue;
+        }
+        let existing_tokens = normalized_token_set(&format!("{s} {p} {o}"));
+        if token_jaccard(&incoming_tokens, &existing_tokens) >= 0.90 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Recall structured facts scored by term match, confidence, recency, and access count,
@@ -291,12 +410,16 @@ pub fn recall(db: &Db, config: &BrainConfig, params: RecallParams) -> Result<Rec
     let query_lower = query_trimmed.to_lowercase();
     let query_terms = extract_recall_terms(query_trimmed);
     let now = now_unix();
+    let half_life_days = params
+        .half_life_days
+        .unwrap_or(config.search.freshness_half_life_days);
 
     let candidates: Vec<(FactRecord, f64)> = {
         let conn = db.connect()?;
         let mut sql = String::from(
             "SELECT f.id, s.name, p.slug, f.subject, f.predicate, f.object, f.rationale,
-                    f.confidence, f.status, f.created_at, f.updated_at, f.access_count
+                    f.confidence, f.status, f.created_at, f.updated_at, f.access_count,
+                    f.taint, f.pinned, f.last_accessed_at
              FROM facts f
              JOIN sources s ON s.id = f.source_id
              LEFT JOIN pages p ON p.id = f.page_id
@@ -313,14 +436,32 @@ pub fn recall(db: &Db, config: &BrainConfig, params: RecallParams) -> Result<Rec
             sql.push_str(" AND s.name = ?");
             sql_params.push(rusqlite::types::Value::Text(src.clone()));
         }
+        if let Some(taint_filter) = params.taint {
+            sql.push_str(" AND f.taint = ?");
+            sql_params.push(rusqlite::types::Value::Text(
+                taint_filter.as_str().to_string(),
+            ));
+        }
+        if params.exclude_untrusted {
+            sql.push_str(" AND f.taint != 'untrusted'");
+        }
 
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(sql_params), vault::map_fact_row)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(sql_params), |r| {
+            Ok((vault::map_fact_row(r)?, r.get::<_, i64>(14)?))
+        })?;
 
         let mut scored = Vec::new();
         for r in rows {
-            let fact = r?;
-            if let Some(score) = score_fact(&fact, &query_lower, &query_terms, now) {
+            let (fact, last_accessed_at) = r?;
+            if let Some(score) = score_fact(
+                &fact,
+                last_accessed_at,
+                &query_lower,
+                &query_terms,
+                now,
+                half_life_days,
+            ) {
                 scored.push((fact, score));
             }
         }
@@ -370,6 +511,9 @@ pub fn recall(db: &Db, config: &BrainConfig, params: RecallParams) -> Result<Rec
                 lang: None,
                 limit: Some(limit),
                 snippet_chars: None,
+                exclude_untrusted: params.exclude_untrusted,
+                taint: params.taint,
+                half_life_days: params.half_life_days,
             },
         )?
         .hits
@@ -403,7 +547,14 @@ fn extract_recall_terms(query: &str) -> Vec<String> {
     out
 }
 
-fn score_fact(fact: &FactRecord, query_lower: &str, terms: &[String], now: i64) -> Option<f64> {
+fn score_fact(
+    fact: &FactRecord,
+    last_accessed_at: i64,
+    query_lower: &str,
+    terms: &[String],
+    now: i64,
+    half_life_days: f64,
+) -> Option<f64> {
     let term_score = if terms.is_empty() {
         1.0
     } else {
@@ -475,8 +626,14 @@ fn score_fact(fact: &FactRecord, query_lower: &str, terms: &[String], now: i64) 
     };
 
     let conf_boost = 0.40 * fact.confidence.clamp(0.0, 1.0);
-    let age_days = ((now - fact.updated_at).max(0) as f64) / 86_400.0;
-    let recency_boost = 0.25 * (-age_days / 90.0).exp();
+    let recency_boost = freshness_boost(
+        fact.updated_at,
+        last_accessed_at,
+        now,
+        fact.pinned,
+        half_life_days,
+        0.35,
+    );
     let access_boost =
         0.15 * ((1.0 + fact.access_count.max(0) as f64).ln() / (1.0 + 50.0_f64).ln()).min(1.0);
 
@@ -631,6 +788,8 @@ pub fn replay_facts_jsonl(db: &Db, vault_dir: &Path) -> Result<usize> {
                     object,
                     rationale,
                     confidence,
+                    taint,
+                    pinned,
                     ts,
                 } => {
                     let source_name = match normalize_and_validate_source(Some(source)) {
@@ -674,15 +833,18 @@ pub fn replay_facts_jsonl(db: &Db, vault_dir: &Path) -> Result<usize> {
                         }
                     }
 
+                    let pinned_int = if *pinned { 1i64 } else { 0i64 };
                     let replayed_id = if let Some(eid) = exact_id {
                         tx.execute(
                             "UPDATE facts
                              SET page_id = COALESCE(?2, page_id),
                                  rationale = ?3,
                                  confidence = ?4,
-                                 updated_at = ?5
+                                 updated_at = ?5,
+                                 taint = ?6,
+                                 pinned = ?7
                              WHERE id = ?1",
-                            params![eid, page_id, rationale, conf, ts],
+                            params![eid, page_id, rationale, conf, ts, taint.as_str(), pinned_int],
                         )?;
                         eid
                     } else {
@@ -697,21 +859,38 @@ pub fn replay_facts_jsonl(db: &Db, vault_dir: &Path) -> Result<usize> {
                         };
                         if id_available && let Some(fid) = fact_id {
                             tx.execute(
-                                "INSERT INTO facts(id, source_id, page_id, subject, predicate, object, rationale, confidence, status, created_at, updated_at, last_accessed_at, access_count)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9, ?9, ?9, 0)",
+                                "INSERT INTO facts(id, source_id, page_id, subject, predicate, object, rationale, confidence, status, created_at, updated_at, last_accessed_at, access_count, taint, pinned)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9, ?9, ?9, 0, ?10, ?11)",
                                 params![
-                                    fid, source_id, page_id, subject, predicate, object, rationale,
-                                    conf, ts
+                                    fid,
+                                    source_id,
+                                    page_id,
+                                    subject,
+                                    predicate,
+                                    object,
+                                    rationale,
+                                    conf,
+                                    ts,
+                                    taint.as_str(),
+                                    pinned_int
                                 ],
                             )?;
                             *fid
                         } else {
                             tx.execute(
-                                "INSERT INTO facts(source_id, page_id, subject, predicate, object, rationale, confidence, status, created_at, updated_at, last_accessed_at, access_count)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?8, ?8, 0)",
+                                "INSERT INTO facts(source_id, page_id, subject, predicate, object, rationale, confidence, status, created_at, updated_at, last_accessed_at, access_count, taint, pinned)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?8, ?8, 0, ?9, ?10)",
                                 params![
-                                    source_id, page_id, subject, predicate, object, rationale, conf,
-                                    ts
+                                    source_id,
+                                    page_id,
+                                    subject,
+                                    predicate,
+                                    object,
+                                    rationale,
+                                    conf,
+                                    ts,
+                                    taint.as_str(),
+                                    pinned_int
                                 ],
                             )?;
                             tx.last_insert_rowid()
@@ -800,6 +979,7 @@ mod tests {
                     source: None,
                     page_slug: None,
                     confidence: None,
+                    ..Default::default()
                 }
             ),
             Err(BrainError::InvalidArgument(_))
@@ -819,6 +999,7 @@ mod tests {
                             source: Some(bad_src.into()),
                             page_slug: None,
                             confidence: None,
+                            ..Default::default()
                         }
                     ),
                     Err(BrainError::InvalidArgument(_))
@@ -858,6 +1039,7 @@ mod tests {
                 source: Some("my-repo".into()),
                 page_slug: None,
                 confidence: Some(1.0),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -885,6 +1067,7 @@ mod tests {
                 source: None,
                 page_slug: None,
                 confidence: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -928,6 +1111,7 @@ mod tests {
                 source: None,
                 include_superseded: false,
                 limit: Some(10),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -945,6 +1129,7 @@ mod tests {
                 source: None,
                 include_superseded: true,
                 limit: Some(10),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -967,6 +1152,7 @@ mod tests {
                 tags: vec!["sqlite".into()],
                 source: None,
                 summary: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -983,6 +1169,7 @@ mod tests {
                 source: None,
                 page_slug: Some("arch/db".into()),
                 confidence: Some(0.6),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -999,6 +1186,7 @@ mod tests {
                 source: None,
                 page_slug: Some("arch/db".into()),
                 confidence: Some(0.98),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1017,6 +1205,7 @@ mod tests {
                 source: None,
                 page_slug: None,
                 confidence: Some(0.9),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1042,6 +1231,7 @@ mod tests {
                 source: None,
                 include_superseded: false,
                 limit: Some(5),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1060,6 +1250,7 @@ mod tests {
                 source: None,
                 include_superseded: true,
                 limit: Some(10),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1094,6 +1285,7 @@ mod tests {
                 source: None,
                 include_superseded: true,
                 limit: Some(10),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1133,6 +1325,7 @@ mod tests {
                 tags: vec!["ops".into()],
                 source: None,
                 summary: None,
+                ..Default::default()
             })
             .unwrap();
         brain
@@ -1144,6 +1337,7 @@ mod tests {
                 tags: vec!["ops".into()],
                 source: None,
                 summary: None,
+                ..Default::default()
             })
             .unwrap();
         let f1 = brain
@@ -1155,6 +1349,7 @@ mod tests {
                 source: None,
                 page_slug: Some("ops/alerts".into()),
                 confidence: Some(0.95),
+                ..Default::default()
             })
             .unwrap();
         let f2 = brain
@@ -1166,6 +1361,7 @@ mod tests {
                 source: None,
                 page_slug: None,
                 confidence: None,
+                ..Default::default()
             })
             .unwrap();
         brain
@@ -1193,6 +1389,7 @@ mod tests {
                 source: None,
                 include_superseded: true,
                 limit: Some(5),
+                ..Default::default()
             })
             .unwrap();
         assert!(rec.facts.is_empty());

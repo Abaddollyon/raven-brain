@@ -2,6 +2,8 @@ pub mod chunker;
 pub mod frontmatter;
 pub mod links;
 
+use crate::admission::{evaluate_page, normalized_token_set, token_jaccard};
+use crate::config::BrainConfig;
 use crate::db::{Db, VAULT_SOURCE_NAME};
 use crate::error::{BrainError, Result};
 use crate::text::{
@@ -241,6 +243,8 @@ struct PageIndexInput {
     chunks: Vec<MarkdownChunk>,
     links: Vec<ExtractedLink>,
     updated_at: i64,
+    taint: TaintLevel,
+    pinned: bool,
 }
 
 struct ExistingPageOwnership {
@@ -313,10 +317,10 @@ fn upsert_page_in_tx(
 
     let tags_json = serde_json::to_string(&input.tags)?;
 
-    // Upsert `pages` preserving `pages.id` on conflict so facts and incoming links stay bound.
+    // Upsert `pages` preserving `pages.id`, `access_count`, and `last_accessed_at` on conflict.
     tx.execute(
-        "INSERT INTO pages(slug, source_id, file_id, title, kind, tags_json, frontmatter_json, summary, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "INSERT INTO pages(slug, source_id, file_id, title, kind, tags_json, frontmatter_json, summary, updated_at, taint, pinned, last_accessed_at, access_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?9, 0)
          ON CONFLICT(slug) DO UPDATE SET
              source_id = excluded.source_id,
              file_id = excluded.file_id,
@@ -325,7 +329,9 @@ fn upsert_page_in_tx(
              tags_json = excluded.tags_json,
              frontmatter_json = excluded.frontmatter_json,
              summary = excluded.summary,
-             updated_at = excluded.updated_at",
+             updated_at = excluded.updated_at,
+             taint = excluded.taint,
+             pinned = excluded.pinned",
         params![
             input.slug,
             logical_source_id,
@@ -335,13 +341,15 @@ fn upsert_page_in_tx(
             tags_json,
             input.frontmatter_json,
             input.summary,
-            input.updated_at
+            input.updated_at,
+            input.taint.as_str(),
+            if input.pinned { 1i64 } else { 0i64 }
         ],
     )?;
-    let page_id: i64 = tx.query_row(
-        "SELECT id FROM pages WHERE slug = ?1",
+    let (page_id, access_count): (i64, i64) = tx.query_row(
+        "SELECT id, access_count FROM pages WHERE slug = ?1",
         params![input.slug],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
 
     // Clean up old chunk embeddings and replace chunks atomically.
@@ -478,6 +486,10 @@ fn upsert_page_in_tx(
             summary: input.summary.clone(),
             rel_path: input.rel_path.clone(),
             updated_at: input.updated_at,
+            taint: input.taint,
+            pinned: input.pinned,
+            access_count,
+            admission: None,
         },
         old_rel_path_to_remove,
     ))
@@ -580,8 +592,61 @@ fn check_non_vault_page_conflict(db: &Db, slug: &str) -> Result<()> {
     Ok(())
 }
 
-/// Create or update a vault Markdown page atomically on disk and in SQLite.
+fn has_near_duplicate_page(
+    db: &Db,
+    source_name: &str,
+    slug: &str,
+    title: &str,
+    summary: &str,
+    body: &str,
+) -> Result<bool> {
+    let conn = db.connect()?;
+    let Some(source_id) = Db::resolve_source_id(&conn, source_name)? else {
+        return Ok(false);
+    };
+    let incoming_tokens = normalized_token_set(&format!("{title}\n{summary}\n{body}"));
+    if incoming_tokens.len() < 4 {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT p.slug, p.title, p.summary, COALESCE((SELECT content FROM chunks c WHERE c.page_id = p.id ORDER BY c.id ASC LIMIT 1), '')
+         FROM pages p
+         WHERE p.source_id = ?1 AND p.slug != ?2
+         ORDER BY p.updated_at DESC
+         LIMIT 25",
+    )?;
+    let rows = stmt.query_map(params![source_id, slug], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (_s, existing_title, existing_summary, existing_chunk) = row?;
+        let existing_tokens =
+            normalized_token_set(&format!("{existing_title}\n{existing_summary}\n{existing_chunk}"));
+        if token_jaccard(&incoming_tokens, &existing_tokens) >= 0.90 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Create or update a vault Markdown page atomically on disk and in SQLite using default config.
 pub fn put_page(db: &Db, vault_dir: &Path, params: PutPageParams) -> Result<PageSummary> {
+    let cfg = BrainConfig::default();
+    put_page_with_config(db, vault_dir, &cfg, params)
+}
+
+/// Create or update a vault Markdown page atomically on disk and in SQLite with admission & taint support.
+pub fn put_page_with_config(
+    db: &Db,
+    vault_dir: &Path,
+    config: &BrainConfig,
+    params: PutPageParams,
+) -> Result<PageSummary> {
     let slug = normalize_slug(&params.slug)?;
     if is_reserved_repo_slug(&slug) {
         return Err(BrainError::InvalidSlug(
@@ -599,7 +664,6 @@ pub fn put_page(db: &Db, vault_dir: &Path, params: PutPageParams) -> Result<Page
 
     let (source_name, folder_name) = resolve_source_folder(params.source.as_deref())?;
     let rel_path = format!("{folder_name}/{slug}.md");
-    let target_path = safe_vault_path(vault_dir, &rel_path, true)?;
 
     // If caller passed a body with existing frontmatter, preserve extra keys and avoid double frontmatter.
     let (body_fm, clean_body, _) = parse_frontmatter(&params.body);
@@ -611,6 +675,40 @@ pub fn put_page(db: &Db, vault_dir: &Path, params: PutPageParams) -> Result<Page
         }
     }
     let summary = derive_summary(params.summary.as_deref(), clean_body);
+    let taint = TaintLevel::infer(params.taint.or(body_fm.taint), Some(&source_name), &tags);
+    let pinned = params.pinned || body_fm.pinned;
+
+    // Optional ingest admission filter (runs before touching disk or SQLite).
+    let effective_mode = params.admission_mode.unwrap_or(config.admission.mode);
+    let near_duplicate = if !params.force && effective_mode != AdmissionMode::Off {
+        has_near_duplicate_page(db, &source_name, &slug, &title, &summary, clean_body)?
+    } else {
+        false
+    };
+    let verdict = evaluate_page(
+        &title,
+        clean_body,
+        params.kind,
+        taint,
+        pinned,
+        near_duplicate,
+        &config.admission,
+        params.admission_mode,
+        params.force,
+    );
+    if verdict.mode == AdmissionMode::Enforce && !verdict.admitted {
+        let reason = if verdict.reasons.is_empty() {
+            "below admission signal threshold".to_string()
+        } else {
+            verdict.reasons.join(", ")
+        };
+        return Err(BrainError::AdmissionRejected {
+            score: verdict.score,
+            reason,
+        });
+    }
+
+    let target_path = safe_vault_path(vault_dir, &rel_path, true)?;
 
     let fm = Frontmatter {
         title: Some(title.clone()),
@@ -622,6 +720,8 @@ pub fn put_page(db: &Db, vault_dir: &Path, params: PutPageParams) -> Result<Page
         } else {
             Some(summary.clone())
         },
+        taint: Some(taint),
+        pinned,
         extra: body_fm.extra,
     };
 
@@ -651,15 +751,21 @@ pub fn put_page(db: &Db, vault_dir: &Path, params: PutPageParams) -> Result<Page
         chunks,
         links: extracted_links,
         updated_at: now,
+        taint,
+        pinned,
     };
 
-    let (summary_out, old_rel_path) =
+    let (mut summary_out, old_rel_path) =
         db.with_write_tx(|tx| upsert_page_in_tx(tx, vault_dir, &input))?;
 
     if let Some(old_rel) = old_rel_path
         && let Ok(old_path) = safe_vault_path(vault_dir, &old_rel, false)
     {
         let _ = fs::remove_file(old_path);
+    }
+
+    if verdict.mode != AdmissionMode::Off {
+        summary_out.admission = Some(verdict);
     }
 
     Ok(summary_out)
@@ -677,7 +783,8 @@ pub fn get_page(db: &Db, vault_dir: &Path, slug: &str) -> Result<PageDetail> {
                 p.summary, p.updated_at,
                 COALESCE(f.rel_path, ''),
                 COALESCE(fs.kind, 'vault'),
-                COALESCE(fs.root_path, '')
+                COALESCE(fs.root_path, ''),
+                p.taint, p.pinned, p.access_count
              FROM pages p
              JOIN sources s ON s.id = p.source_id
              LEFT JOIN files f ON f.id = p.file_id
@@ -698,6 +805,9 @@ pub fn get_page(db: &Db, vault_dir: &Path, slug: &str) -> Result<PageDetail> {
                     r.get::<_, String>(9)?,
                     r.get::<_, String>(10)?,
                     r.get::<_, String>(11)?,
+                    r.get::<_, String>(12)?,
+                    r.get::<_, i64>(13)?,
+                    r.get::<_, i64>(14)?,
                 ))
             },
         )
@@ -717,6 +827,9 @@ pub fn get_page(db: &Db, vault_dir: &Path, slug: &str) -> Result<PageDetail> {
         rel_path,
         file_source_kind,
         file_source_root,
+        taint_str,
+        pinned_int,
+        mut access_count,
     ) = row;
 
     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
@@ -735,6 +848,22 @@ pub fn get_page(db: &Db, vault_dir: &Path, slug: &str) -> Result<PageDetail> {
     let outgoing_links = load_outgoing_links(&conn, page_id)?;
     let backlinks = load_page_backlinks(&conn, page_id, &slug_val)?;
     let linked_facts = load_facts_for_page_ids(&conn, &[page_id])?;
+    drop(conn);
+
+    // Best-effort bump of page recency/access telemetry (never fails a read under contention).
+    let now = now_unix();
+    if db
+        .with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE pages SET last_accessed_at = ?2, access_count = access_count + 1 WHERE id = ?1",
+                params![page_id, now],
+            )?;
+            Ok(())
+        })
+        .is_ok()
+    {
+        access_count += 1;
+    }
 
     Ok(PageDetail {
         page: PageSummary {
@@ -747,6 +876,10 @@ pub fn get_page(db: &Db, vault_dir: &Path, slug: &str) -> Result<PageDetail> {
             summary,
             rel_path,
             updated_at,
+            taint: TaintLevel::parse(&taint_str),
+            pinned: pinned_int != 0,
+            access_count,
+            admission: None,
         },
         body,
         frontmatter,
@@ -855,7 +988,7 @@ pub fn list_pages(db: &Db, params: ListPagesParams) -> Result<Vec<PageSummary>> 
         });
 
     let mut sql = String::from(
-        "SELECT p.id, p.slug, s.name, p.title, p.kind, p.tags_json, p.summary, COALESCE(f.rel_path, ''), p.updated_at
+        "SELECT p.id, p.slug, s.name, p.title, p.kind, p.tags_json, p.summary, COALESCE(f.rel_path, ''), p.updated_at, p.taint, p.pinned, p.access_count
          FROM pages p
          JOIN sources s ON s.id = p.source_id
          LEFT JOIN files f ON f.id = p.file_id
@@ -871,7 +1004,14 @@ pub fn list_pages(db: &Db, params: ListPagesParams) -> Result<Vec<PageSummary>> 
         sql.push_str(" AND p.kind = ?");
         sql_params.push(rusqlite::types::Value::Text(kind.as_str().to_string()));
     }
-    sql.push_str(" ORDER BY p.updated_at DESC, p.slug ASC");
+    if let Some(taint) = params.taint {
+        sql.push_str(" AND p.taint = ?");
+        sql_params.push(rusqlite::types::Value::Text(taint.as_str().to_string()));
+    }
+    if params.exclude_untrusted {
+        sql.push_str(" AND p.taint != 'untrusted'");
+    }
+    sql.push_str(" ORDER BY p.pinned DESC, p.updated_at DESC, p.slug ASC");
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(sql_params), |r| {
@@ -885,12 +1025,28 @@ pub fn list_pages(db: &Db, params: ListPagesParams) -> Result<Vec<PageSummary>> 
             r.get::<_, String>(6)?,
             r.get::<_, String>(7)?,
             r.get::<_, i64>(8)?,
+            r.get::<_, String>(9)?,
+            r.get::<_, i64>(10)?,
+            r.get::<_, i64>(11)?,
         ))
     })?;
 
     let mut out = Vec::new();
     for r in rows {
-        let (id, slug, source, title, kind_str, tags_json, summary, rel_path, updated_at) = r?;
+        let (
+            id,
+            slug,
+            source,
+            title,
+            kind_str,
+            tags_json,
+            summary,
+            rel_path,
+            updated_at,
+            taint_str,
+            pinned_int,
+            access_count,
+        ) = r?;
         let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
         if let Some(ref want_tag) = tag_filter
             && !tags.iter().any(|t| t.eq_ignore_ascii_case(want_tag))
@@ -907,6 +1063,10 @@ pub fn list_pages(db: &Db, params: ListPagesParams) -> Result<Vec<PageSummary>> 
             summary,
             rel_path,
             updated_at,
+            taint: TaintLevel::parse(&taint_str),
+            pinned: pinned_int != 0,
+            access_count,
+            admission: None,
         });
         if out.len() >= limit {
             break;
@@ -1133,7 +1293,8 @@ fn load_facts_for_page_ids(conn: &Connection, page_ids: &[i64]) -> Result<Vec<Fa
     let placeholders: Vec<&str> = page_ids.iter().map(|_| "?").collect();
     let sql = format!(
         "SELECT f.id, s.name, p.slug, f.subject, f.predicate, f.object, f.rationale,
-                f.confidence, f.status, f.created_at, f.updated_at, f.access_count
+                f.confidence, f.status, f.created_at, f.updated_at, f.access_count,
+                f.taint, f.pinned
          FROM facts f
          JOIN sources s ON s.id = f.source_id
          LEFT JOIN pages p ON p.id = f.page_id
@@ -1168,7 +1329,8 @@ fn load_linked_facts_for_target(
 
     let mut stmt = conn.prepare(
         "SELECT f.id, s.name, p.slug, f.subject, f.predicate, f.object, f.rationale,
-                f.confidence, f.status, f.created_at, f.updated_at, f.access_count
+                f.confidence, f.status, f.created_at, f.updated_at, f.access_count,
+                f.taint, f.pinned
          FROM facts f
          JOIN sources s ON s.id = f.source_id
          LEFT JOIN pages p ON p.id = f.page_id
@@ -1200,6 +1362,8 @@ fn load_linked_facts_for_target(
 
 pub(crate) fn map_fact_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactRecord> {
     let status_str: String = row.get(8)?;
+    let taint_str: String = row.get(12)?;
+    let pinned_int: i64 = row.get(13)?;
     Ok(FactRecord {
         id: row.get(0)?,
         source: row.get(1)?,
@@ -1213,6 +1377,8 @@ pub(crate) fn map_fact_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactReco
         created_at: row.get(9)?,
         updated_at: row.get(10)?,
         access_count: row.get(11)?,
+        taint: TaintLevel::parse(&taint_str),
+        pinned: pinned_int != 0,
     })
 }
 
@@ -1453,6 +1619,8 @@ pub fn index_vault(db: &Db, vault_dir: &Path, full: bool) -> Result<IndexReport>
         let kind = fm.kind.unwrap_or(PageKind::Note);
         let tags = fm.tags.clone();
         let summary = derive_summary(fm.summary.as_deref(), body);
+        let taint = TaintLevel::infer(fm.taint, Some(&source_name), &tags);
+        let pinned = fm.pinned;
         let chunks = chunk_markdown(body, body_start_line);
         let extracted_links = extract_links(body);
         let frontmatter_json = serde_json::to_string(&fm.to_json_value())?;
@@ -1473,6 +1641,8 @@ pub fn index_vault(db: &Db, vault_dir: &Path, full: bool) -> Result<IndexReport>
             chunks,
             links: extracted_links,
             updated_at: now,
+            taint,
+            pinned,
         });
     }
 
@@ -1694,6 +1864,7 @@ mod tests {
                 tags: vec![],
                 source: None,
                 summary: None,
+                ..Default::default()
             },
         );
         assert!(matches!(err, Err(BrainError::InvalidSlug(_, _))));
@@ -1710,6 +1881,7 @@ mod tests {
                 tags: vec![],
                 source: None,
                 summary: None,
+                ..Default::default()
             },
         );
         assert!(matches!(repo_prefix_err, Err(BrainError::InvalidSlug(_, _))));
@@ -1725,6 +1897,7 @@ mod tests {
                 tags: vec![],
                 source: Some("../escape".into()),
                 summary: None,
+                ..Default::default()
             },
         );
         assert!(matches!(err2, Err(BrainError::InvalidArgument(_))));
@@ -1747,6 +1920,7 @@ mod tests {
                     tags: vec![],
                     source: None,
                     summary: None,
+                    ..Default::default()
                 },
             );
             assert!(matches!(sym_err, Err(BrainError::InvalidPath(_, _))));
@@ -1788,6 +1962,7 @@ mod tests {
                 tags: vec![],
                 source: None,
                 summary: None,
+                ..Default::default()
             },
         );
         assert!(matches!(err, Err(BrainError::InvalidArgument(_))));
@@ -1838,6 +2013,7 @@ mod tests {
                 tags: vec!["auth".into(), "security".into()],
                 source: Some("my-repo".into()),
                 summary: Some("Auth flow architecture".into()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1872,6 +2048,7 @@ mod tests {
                 tags: vec!["sqlite".into()],
                 source: None,
                 summary: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1888,6 +2065,7 @@ mod tests {
                 source: Some("my-repo".into()),
                 page_slug: Some("arch/auth-flow".into()),
                 confidence: Some(0.95),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1958,6 +2136,7 @@ mod tests {
                 tags: vec![],
                 source: None,
                 summary: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2016,6 +2195,7 @@ mod tests {
                 tags: vec!["v1".into()],
                 source: None,
                 summary: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2032,6 +2212,7 @@ mod tests {
                 source: None,
                 page_slug: Some("arch/design".into()),
                 confidence: Some(1.0),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2048,6 +2229,7 @@ mod tests {
                 tags: vec!["v2".into()],
                 source: Some("proj-x".into()),
                 summary: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2075,6 +2257,7 @@ mod tests {
                 tags: vec![],
                 source: None,
                 summary: None,
+                ..Default::default()
             },
         )
         .unwrap();

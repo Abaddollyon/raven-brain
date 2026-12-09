@@ -50,7 +50,7 @@ fn wal_multiprocess_readers_and_parallel_writers_zero_busy_failures() {
                         String::from_utf8_lossy(&output.stdout)
                     )
                 })?;
-                if json["schema_version"] != 1 {
+                if json["schema_version"] != raven_brain_core::db::schema::SCHEMA_VERSION {
                     return Err(format!(
                         "proc {proc_idx} wave {wave} unexpected schema_version: {json}"
                     ));

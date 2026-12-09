@@ -1,4 +1,5 @@
 use crate::error::Result;
+use crate::types::AdmissionMode;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -12,6 +13,8 @@ pub struct BrainConfig {
     pub embeddings: EmbeddingConfig,
     #[serde(default)]
     pub search: SearchDefaults,
+    #[serde(default)]
+    pub admission: AdmissionConfig,
     #[serde(default)]
     pub repos: Vec<RegisteredRepo>,
 }
@@ -68,6 +71,12 @@ pub struct SearchDefaults {
     pub limit: usize,
     #[serde(default = "default_snippet_chars")]
     pub snippet_chars: usize,
+    /// Exponential freshness decay half-life in days (`0.0` disables decay).
+    #[serde(default = "default_freshness_half_life_days")]
+    pub freshness_half_life_days: f64,
+    /// Maximum bounded freshness boost applied to search ranking.
+    #[serde(default = "default_freshness_weight")]
+    pub freshness_weight: f64,
 }
 
 fn default_limit() -> usize {
@@ -78,11 +87,44 @@ fn default_snippet_chars() -> usize {
     500
 }
 
+fn default_freshness_half_life_days() -> f64 {
+    14.0
+}
+
+fn default_freshness_weight() -> f64 {
+    0.15
+}
+
 impl Default for SearchDefaults {
     fn default() -> Self {
         Self {
             limit: default_limit(),
             snippet_chars: default_snippet_chars(),
+            freshness_half_life_days: default_freshness_half_life_days(),
+            freshness_weight: default_freshness_weight(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdmissionConfig {
+    /// `off` | `warn` (default: score and attach verdict) | `enforce` (reject low-signal writes unless `force: true`).
+    #[serde(default)]
+    pub mode: AdmissionMode,
+    /// Minimum signal score in `[0.0, 1.0]` required for admission.
+    #[serde(default = "default_admission_min_score")]
+    pub min_score: f64,
+}
+
+fn default_admission_min_score() -> f64 {
+    0.35
+}
+
+impl Default for AdmissionConfig {
+    fn default() -> Self {
+        Self {
+            mode: AdmissionMode::Warn,
+            min_score: default_admission_min_score(),
         }
     }
 }
