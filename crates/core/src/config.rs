@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 pub const ENV_HOME: &str = "RAVEN_BRAIN_HOME";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BrainConfig {
     #[serde(default)]
     pub embeddings: EmbeddingConfig,
@@ -14,16 +14,6 @@ pub struct BrainConfig {
     pub search: SearchDefaults,
     #[serde(default)]
     pub repos: Vec<RegisteredRepo>,
-}
-
-impl Default for BrainConfig {
-    fn default() -> Self {
-        Self {
-            embeddings: EmbeddingConfig::default(),
-            search: SearchDefaults::default(),
-            repos: Vec::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,11 +123,8 @@ impl BrainConfig {
     pub fn save(&self, home_dir: &Path) -> Result<()> {
         fs::create_dir_all(home_dir)?;
         let path = home_dir.join("config.toml");
-        let tmp = home_dir.join(format!(".config.toml.{}.tmp", std::process::id()));
         let text = toml::to_string_pretty(self)?;
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
+        crate::text::atomic_write_file(&path, text.as_bytes())
     }
 
     pub fn upsert_repo(&mut self, name: &str, path: &str) {

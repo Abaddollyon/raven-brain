@@ -14,10 +14,14 @@ use crate::db::Db;
 use crate::error::Result;
 use crate::types::*;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
+
+static CONFIG_SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Primary facade for `raven-brain-core`.
 ///
@@ -136,7 +140,8 @@ impl Brain {
 
     pub fn index_repo(&self, params: IndexRepoParams) -> Result<IndexReport> {
         let report = code::index_repo(&self.db, params)?;
-        // Persist registered repo in config.toml so `doctor --rebuild` knows about it.
+        // Persist registered repo in config.toml under a process lock so `doctor --rebuild` knows about it.
+        let _guard = CONFIG_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(mut cfg) = BrainConfig::load_or_default(&self.home_dir) {
             cfg.upsert_repo(&report.source, &report.root_path);
             let _ = cfg.save(&self.home_dir);
@@ -258,18 +263,33 @@ impl Brain {
             }
         }
 
-        // Remove brain.db (+ wal/shm) and recreate fresh schema.
+        // Remove brain.db (+ wal/shm) using OsString (UTF-8 safe) and fail fast if locked.
         for suffix in ["", "-wal", "-shm"] {
-            let p = PathBuf::from(format!("{}{}", self.db.path().display(), suffix));
-            if p.exists() {
-                let _ = fs::remove_file(&p);
+            let mut os = OsString::from(self.db.path().as_os_str());
+            os.push(suffix);
+            let p = PathBuf::from(os);
+            match fs::remove_file(&p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(crate::error::BrainError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "failed to remove `{}` during rebuild (close other rbrain processes first): {e}",
+                            p.display()
+                        ),
+                    )));
+                }
             }
         }
         let fresh_db = Db::open(self.db.path().to_path_buf(), &self.vault_dir)?;
 
+        // 1. Reindex vault pages first.
         let vault_report = vault::index_vault(&fresh_db, &self.vault_dir, true)?;
-        let facts_replayed = facts::replay_facts_jsonl(&fresh_db, &self.vault_dir)?;
 
+        // 2. Reindex registered code repositories BEFORE replaying facts so repo sources
+        //    keep `kind = 'repo'` and repo doc pages exist for `facts.page_id` resolution,
+        //    and vault `code_ref` links get backfilled to newly indexed symbols.
         let mut repos_reindexed = 0usize;
         for (name, root_path) in repo_list {
             if Path::new(&root_path).exists() {
@@ -288,6 +308,9 @@ impl Brain {
                 issues.push(format!("repo `{name}` root missing: {root_path}"));
             }
         }
+
+        // 3. Replay facts.jsonl onto the freshly rebuilt DB.
+        let facts_replayed = facts::replay_facts_jsonl(&fresh_db, &self.vault_dir)?;
 
         let (ok_after, detail_after) = fresh_db.quick_check()?;
         Ok(DoctorReport {

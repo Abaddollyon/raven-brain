@@ -3,7 +3,9 @@ pub mod schema;
 use crate::error::{BrainError, Result};
 use crate::text::now_unix;
 use crate::types::{SourceKind, SourceStatus};
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -24,6 +26,7 @@ impl Db {
         fs::create_dir_all(vault_dir)?;
         let db = Self { path };
         let mut conn = db.connect()?;
+        db.enable_wal(&conn)?;
         db.migrate(&mut conn)?;
         db.ensure_vault_source(&mut conn, vault_dir)?;
         Ok(db)
@@ -39,9 +42,10 @@ impl Db {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
         conn.busy_timeout(Duration::from_millis(5_000))?;
+        // Note: journal_mode=WAL is set once in Db::open to avoid unnecessary write-lock
+        // contention on every read-only connection open.
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+            "PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;
              PRAGMA cache_size = -32000;",
@@ -49,8 +53,25 @@ impl Db {
         Ok(conn)
     }
 
+    fn enable_wal(&self, conn: &Connection) -> Result<()> {
+        let max_attempts = 10;
+        for attempt in 0..max_attempts {
+            match conn.pragma_update(None, "journal_mode", "WAL") {
+                Ok(()) => return Ok(()),
+                Err(e) if is_busy(&e) && attempt + 1 < max_attempts => {
+                    sleep_backoff(attempt);
+                }
+                Err(e) if is_busy(&e) => return Err(BrainError::Busy(e.to_string())),
+                Err(e) => return Err(BrainError::Sqlite(e)),
+            }
+        }
+        Ok(())
+    }
+
     /// Execute a write closure inside a `BEGIN IMMEDIATE` transaction with bounded
     /// retry/backoff on `SQLITE_BUSY` or `SQLITE_LOCKED`.
+    /// Callers MUST NOT rely on mutations to outer state persisting cleanly across retries;
+    /// return outputs from the closure instead.
     pub fn with_write_tx<T, F>(&self, mut f: F) -> Result<T>
     where
         F: FnMut(&Transaction<'_>) -> Result<T>,
@@ -66,12 +87,17 @@ impl Db {
                             sleep_backoff(attempt);
                             continue;
                         }
+                        Err(e) if is_busy(&e) => return Err(BrainError::Busy(e.to_string())),
                         Err(e) => return Err(BrainError::Sqlite(e)),
                     },
                     Err(BrainError::Sqlite(e)) if is_busy(&e) && attempt + 1 < max_attempts => {
                         let _ = tx.rollback();
                         sleep_backoff(attempt);
                         continue;
+                    }
+                    Err(BrainError::Sqlite(e)) if is_busy(&e) => {
+                        let _ = tx.rollback();
+                        return Err(BrainError::Busy(e.to_string()));
                     }
                     Err(err) => {
                         let _ = tx.rollback();
@@ -114,6 +140,7 @@ impl Db {
                     Err(e) if is_busy(&e) && attempt + 1 < max_attempts => {
                         sleep_backoff(attempt);
                     }
+                    Err(e) if is_busy(&e) => return Err(BrainError::Busy(e.to_string())),
                     Err(e) => return Err(BrainError::Sqlite(e)),
                 }
             }
@@ -135,6 +162,7 @@ impl Db {
                 Err(e) if is_busy(&e) && attempt + 1 < max_attempts => {
                     sleep_backoff(attempt);
                 }
+                Err(e) if is_busy(&e) => return Err(BrainError::Busy(e.to_string())),
                 Err(e) => return Err(BrainError::Sqlite(e)),
             }
         }
@@ -163,19 +191,54 @@ impl Db {
         Ok(id)
     }
 
+    /// Ensure a named source exists without corrupting `sources.kind`:
+    /// - Rejects registering the reserved `"vault"` source as `SourceKind::Repo`.
+    /// - Promotes an existing `'vault'` placeholder (created earlier by a repo-scoped page/fact)
+    ///   to `'repo'` and updates `root_path` when called with `SourceKind::Repo`.
+    /// - Never downgrades an existing `'repo'` source to `'vault'` or overwrites its repo `root_path`.
     pub fn ensure_named_source(
         tx: &Transaction<'_>,
         name: &str,
         kind: SourceKind,
         root_path: &str,
     ) -> Result<i64> {
-        if let Some(id) = Self::resolve_source_id(tx, name)? {
-            tx.execute(
-                "UPDATE sources SET root_path = ?2 WHERE id = ?1",
-                params![id, root_path],
-            )?;
-            return Ok(id);
+        if kind == SourceKind::Repo && name.eq_ignore_ascii_case(VAULT_SOURCE_NAME) {
+            return Err(BrainError::InvalidArgument(
+                "cannot register a code repository with reserved source name `vault`".into(),
+            ));
         }
+
+        let existing: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, kind FROM sources WHERE name = ?1",
+                params![name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        if let Some((id, existing_kind)) = existing {
+            match (SourceKind::parse(&existing_kind), kind) {
+                (SourceKind::Repo, SourceKind::Vault) => {
+                    // Preserve repo kind and root_path when a vault page/fact references it.
+                    return Ok(id);
+                }
+                (_, SourceKind::Repo) => {
+                    tx.execute(
+                        "UPDATE sources SET kind = 'repo', root_path = ?2 WHERE id = ?1",
+                        params![id, root_path],
+                    )?;
+                    return Ok(id);
+                }
+                (SourceKind::Vault, SourceKind::Vault) => {
+                    tx.execute(
+                        "UPDATE sources SET root_path = ?2 WHERE id = ?1",
+                        params![id, root_path],
+                    )?;
+                    return Ok(id);
+                }
+            }
+        }
+
         tx.execute(
             "INSERT INTO sources(name, kind, root_path, last_indexed_at) VALUES (?1, ?2, ?3, 0)",
             params![name, kind.as_str(), root_path],
@@ -250,5 +313,41 @@ mod tests {
         let sources = db2.list_source_statuses().unwrap();
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].name, VAULT_SOURCE_NAME);
+    }
+
+    #[test]
+    fn ensure_named_source_promotes_vault_placeholder_and_protects_reserved_vault() {
+        let tmp = TempDir::new().unwrap();
+        let db = Db::open(tmp.path().join("brain.db"), &tmp.path().join("vault")).unwrap();
+
+        // Reserved "vault" cannot be registered as Repo.
+        let err = db
+            .with_write_tx(|tx| Db::ensure_named_source(tx, "vault", SourceKind::Repo, "/tmp/v"))
+            .unwrap_err();
+        assert!(err.to_string().contains("reserved"));
+
+        // Placeholder vault source gets promoted to Repo without losing ID, and never downgraded.
+        let id1 = db
+            .with_write_tx(|tx| {
+                Db::ensure_named_source(tx, "my-repo", SourceKind::Vault, "/vault/my-repo")
+            })
+            .unwrap();
+        let id2 = db
+            .with_write_tx(|tx| {
+                Db::ensure_named_source(tx, "my-repo", SourceKind::Repo, "/code/my-repo")
+            })
+            .unwrap();
+        let id3 = db
+            .with_write_tx(|tx| {
+                Db::ensure_named_source(tx, "my-repo", SourceKind::Vault, "/vault/my-repo")
+            })
+            .unwrap();
+        assert_eq!(id1, id2);
+        assert_eq!(id2, id3);
+
+        let statuses = db.list_source_statuses().unwrap();
+        let my = statuses.iter().find(|s| s.name == "my-repo").unwrap();
+        assert_eq!(my.kind, SourceKind::Repo);
+        assert_eq!(my.root_path, "/code/my-repo");
     }
 }

@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS files (
     UNIQUE(source_id, rel_path)
 );
 CREATE INDEX IF NOT EXISTS idx_files_source ON files(source_id);
+CREATE INDEX IF NOT EXISTS idx_files_rel_path ON files(rel_path);
 
 CREATE TABLE IF NOT EXISTS pages (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -118,6 +119,8 @@ CREATE TABLE IF NOT EXISTS symbols (
 );
 CREATE INDEX IF NOT EXISTS idx_symbols_source_name ON symbols(source_id, name);
 CREATE INDEX IF NOT EXISTS idx_symbols_qualified ON symbols(source_id, qualified_name);
+CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+CREATE INDEX IF NOT EXISTS idx_symbols_qname ON symbols(qualified_name);
 CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
