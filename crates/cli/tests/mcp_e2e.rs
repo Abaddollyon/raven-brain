@@ -739,3 +739,272 @@ fn mcp_full_16_tools_cross_module_and_rebuild() {
     assert_eq!(pst["total_facts_active"], 1, "post-rebuild status: {pst}");
     assert!(pst["total_symbols"].as_i64().unwrap() >= 4);
 }
+
+#[test]
+fn mcp_protocol_hardening_regression() {
+    let tmp = TempDir::new().unwrap();
+    let mut child = Command::new(BIN)
+        .args(["mcp", "--home"])
+        .arg(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rbrain mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    // 1. Invalid UTF-8 line returns -32700 and server stays alive.
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\xff\xfe\"}\n")
+        .unwrap();
+    stdin.flush().unwrap();
+    let (_, utf8_err) = read_json_line(&mut reader);
+    assert_eq!(utf8_err["id"], Value::Null);
+    assert_eq!(utf8_err["error"]["code"], -32700);
+
+    // 2. notifications/cancelled WITH explicit "id": null produces ZERO bytes on stdout.
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "method": "notifications/cancelled",
+            "params": { "requestId": 1 }
+        }),
+    );
+
+    // Follow immediately with ping (id: 2) to prove notifications/cancelled emitted no reply.
+    send_json(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+    );
+    let (_, ping_after_notif) = read_json_line(&mut reader);
+    assert_eq!(ping_after_notif["id"], 2);
+    assert_eq!(ping_after_notif["result"], json!({}));
+
+    // 3. Invalid non-notification id types (Bool, Array, Object, Null) return -32600.
+    for bad_id in [json!(true), json!([1, 2]), json!({ "a": 1 }), Value::Null] {
+        send_json(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": bad_id,
+                "method": "ping"
+            }),
+        );
+        let (_, err_resp) = read_json_line(&mut reader);
+        assert_eq!(err_resp["id"], Value::Null, "resp={err_resp}");
+        assert_eq!(err_resp["error"]["code"], -32600, "resp={err_resp}");
+    }
+
+    // 4. Verify aligned schema bounds in tools/list.
+    send_json(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": "list-bounds", "method": "tools/list" }),
+    );
+    let (_, list_resp) = read_json_line(&mut reader);
+    assert_eq!(list_resp["id"], "list-bounds");
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    let search_tool = tools.iter().find(|t| t["name"] == "search").unwrap();
+    assert_eq!(
+        search_tool["inputSchema"]["properties"]["snippet_chars"]["minimum"],
+        64
+    );
+    let flow_tool = tools.iter().find(|t| t["name"] == "code_flow").unwrap();
+    assert_eq!(
+        flow_tool["inputSchema"]["properties"]["max_depth"]["maximum"],
+        8
+    );
+
+    // 5. Oversized line (> 16 MiB) returns -32600 without OOMing/crashing, then recovers cleanly.
+    let chunk = vec![b'a'; 64 * 1024];
+    for _ in 0..257 {
+        // 257 * 64 KiB = 16 MiB + 64 KiB
+        stdin.write_all(&chunk).unwrap();
+    }
+    stdin.write_all(b"\n").unwrap();
+    stdin.flush().unwrap();
+    let (_, too_long_err) = read_json_line(&mut reader);
+    assert_eq!(too_long_err["id"], Value::Null);
+    assert_eq!(too_long_err["error"]["code"], -32600);
+
+    // Final ping proves full recovery after invalid UTF-8, invalid IDs, and oversized line.
+    send_json(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 999, "method": "ping" }),
+    );
+    let (_, final_ping) = read_json_line(&mut reader);
+    assert_eq!(final_ping["id"], 999);
+    assert_eq!(final_ping["result"], json!({}));
+
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "rbrain mcp failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn mcp_preregistered_source_promotion_and_vault_protection() {
+    let home = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+
+    std::fs::create_dir_all(repo.path().join("src")).unwrap();
+    std::fs::write(
+        repo.path().join("src/lib.rs"),
+        "pub fn serve_requests() -> u16 { 8080 }\n",
+    )
+    .unwrap();
+
+    let mut child = Command::new(BIN)
+        .args(["mcp", "--home"])
+        .arg(home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rbrain mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }),
+    );
+    let _ = read_json_line(&mut reader);
+
+    let mut call_tool_raw = |id: u64, name: &str, args: Value| -> Value {
+        send_json(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            }),
+        );
+        let (_, resp) = read_json_line(&mut reader);
+        assert_eq!(resp["id"], id);
+        resp
+    };
+
+    // 1. Create a vault page to verify vault protection below.
+    let put_resp = call_tool_raw(
+        2,
+        "put_page",
+        json!({
+            "slug": "notes/keep-me",
+            "title": "Keep Me",
+            "body": "Important vault note that must survive invalid index_repo attempts."
+        }),
+    );
+    assert_eq!(put_resp["result"]["isError"], false, "put_page: {put_resp}");
+
+    // 2. remember() with source="pre-reg-repo" BEFORE index_repo(name="pre-reg-repo").
+    let rem_resp = call_tool_raw(
+        3,
+        "remember",
+        json!({
+            "subject": "serve_requests",
+            "predicate": "port",
+            "object": "8080",
+            "source": "pre-reg-repo"
+        }),
+    );
+    assert_eq!(rem_resp["result"]["isError"], false, "remember: {rem_resp}");
+
+    // 3. index_repo(name="pre-reg-repo") must promote the pre-registered source to kind="repo".
+    let idx_resp = call_tool_raw(
+        4,
+        "index_repo",
+        json!({
+            "path": repo.path().to_string_lossy(),
+            "name": "pre-reg-repo"
+        }),
+    );
+    assert_eq!(idx_resp["result"]["isError"], false, "index_repo: {idx_resp}");
+
+    let status_resp = call_tool_raw(5, "status", json!({}));
+    assert_eq!(status_resp["result"]["isError"], false);
+    let st: Value =
+        serde_json::from_str(status_resp["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    let pre_reg = st["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "pre-reg-repo")
+        .unwrap_or_else(|| panic!("pre-reg-repo missing from status: {st}"));
+    assert_eq!(pre_reg["kind"], "repo", "expected promoted repo kind: {st}");
+
+    // 4. index_repo(name="vault") must be rejected with isError: true and leave vault intact.
+    let bad_vault = call_tool_raw(
+        6,
+        "index_repo",
+        json!({
+            "path": repo.path().to_string_lossy(),
+            "name": "vault"
+        }),
+    );
+    assert_eq!(
+        bad_vault["result"]["isError"], true,
+        "expected index_repo(name=vault) to fail: {bad_vault}"
+    );
+
+    let keep_resp = call_tool_raw(7, "get_page", json!({ "slug": "notes/keep-me" }));
+    assert_eq!(
+        keep_resp["result"]["isError"], false,
+        "vault page damaged after rejected index_repo(name=vault): {keep_resp}"
+    );
+
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+
+    // 5. doctor --rebuild must preserve `pre-reg-repo` as kind == "repo" and keep fact + vault page.
+    let rebuild_out = Command::new(BIN)
+        .args(["doctor", "--rebuild", "--json", "--home"])
+        .arg(home.path())
+        .output()
+        .expect("run doctor --rebuild");
+    assert!(
+        rebuild_out.status.success(),
+        "doctor --rebuild failed: {}",
+        String::from_utf8_lossy(&rebuild_out.stderr)
+    );
+    let rebuild: Value = serde_json::from_slice(&rebuild_out.stdout).unwrap();
+    assert_eq!(rebuild["integrity_ok"], true);
+    assert_eq!(rebuild["rebuilt"], true);
+    assert_eq!(rebuild["repos_reindexed"], 1);
+
+    let post_status = Command::new(BIN)
+        .args(["status", "--json", "--home"])
+        .arg(home.path())
+        .output()
+        .unwrap();
+    assert!(post_status.status.success());
+    let pst: Value = serde_json::from_slice(&post_status.stdout).unwrap();
+    let post_repo = pst["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "pre-reg-repo")
+        .unwrap_or_else(|| panic!("pre-reg-repo missing after rebuild: {pst}"));
+    assert_eq!(
+        post_repo["kind"], "repo",
+        "pre-reg-repo downgraded after doctor --rebuild: {pst}"
+    );
+    assert!(post_repo["symbols"].as_i64().unwrap() >= 1);
+    assert_eq!(pst["total_facts_active"], 1);
+    assert!(pst["total_pages"].as_i64().unwrap() >= 1);
+}
