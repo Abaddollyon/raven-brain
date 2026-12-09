@@ -1,0 +1,254 @@
+pub mod schema;
+
+use crate::error::{BrainError, Result};
+use crate::text::now_unix;
+use crate::types::{SourceKind, SourceStatus};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+
+pub const VAULT_SOURCE_NAME: &str = "vault";
+
+#[derive(Debug, Clone)]
+pub struct Db {
+    path: PathBuf,
+}
+
+impl Db {
+    pub fn open(path: PathBuf, vault_dir: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::create_dir_all(vault_dir)?;
+        let db = Self { path };
+        let mut conn = db.connect()?;
+        db.migrate(&mut conn)?;
+        db.ensure_vault_source(&mut conn, vault_dir)?;
+        Ok(db)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn connect(&self) -> Result<Connection> {
+        let conn = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        )?;
+        conn.busy_timeout(Duration::from_millis(5_000))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -32000;",
+        )?;
+        Ok(conn)
+    }
+
+    /// Execute a write closure inside a `BEGIN IMMEDIATE` transaction with bounded
+    /// retry/backoff on `SQLITE_BUSY` or `SQLITE_LOCKED`.
+    pub fn with_write_tx<T, F>(&self, mut f: F) -> Result<T>
+    where
+        F: FnMut(&Transaction<'_>) -> Result<T>,
+    {
+        let mut conn = self.connect()?;
+        let max_attempts = 12usize;
+        for attempt in 0..max_attempts {
+            match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                Ok(tx) => match f(&tx) {
+                    Ok(val) => match tx.commit() {
+                        Ok(()) => return Ok(val),
+                        Err(e) if is_busy(&e) && attempt + 1 < max_attempts => {
+                            sleep_backoff(attempt);
+                            continue;
+                        }
+                        Err(e) => return Err(BrainError::Sqlite(e)),
+                    },
+                    Err(BrainError::Sqlite(e)) if is_busy(&e) && attempt + 1 < max_attempts => {
+                        let _ = tx.rollback();
+                        sleep_backoff(attempt);
+                        continue;
+                    }
+                    Err(err) => {
+                        let _ = tx.rollback();
+                        return Err(err);
+                    }
+                },
+                Err(e) if is_busy(&e) && attempt + 1 < max_attempts => {
+                    sleep_backoff(attempt);
+                    continue;
+                }
+                Err(e) => {
+                    if is_busy(&e) {
+                        return Err(BrainError::Busy(e.to_string()));
+                    }
+                    return Err(BrainError::Sqlite(e));
+                }
+            }
+        }
+        Err(BrainError::Busy(
+            "exceeded write retry budget under contention".into(),
+        ))
+    }
+
+    fn migrate(&self, conn: &mut Connection) -> Result<()> {
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < schema::SCHEMA_VERSION {
+            let max_attempts = 10;
+            for attempt in 0..max_attempts {
+                match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                    Ok(tx) => {
+                        let current: i64 =
+                            tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+                        if current < schema::SCHEMA_VERSION {
+                            tx.execute_batch(schema::SCHEMA_V1_SQL)?;
+                            tx.pragma_update(None, "user_version", schema::SCHEMA_VERSION)?;
+                        }
+                        tx.commit()?;
+                        break;
+                    }
+                    Err(e) if is_busy(&e) && attempt + 1 < max_attempts => {
+                        sleep_backoff(attempt);
+                    }
+                    Err(e) => return Err(BrainError::Sqlite(e)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_vault_source(&self, conn: &mut Connection, vault_dir: &Path) -> Result<()> {
+        let root = vault_dir.to_string_lossy().to_string();
+        let max_attempts = 8;
+        for attempt in 0..max_attempts {
+            match conn.execute(
+                "INSERT INTO sources(name, kind, root_path, last_indexed_at)
+                 VALUES (?1, 'vault', ?2, ?3)
+                 ON CONFLICT(name) DO UPDATE SET root_path = excluded.root_path",
+                params![VAULT_SOURCE_NAME, root, now_unix()],
+            ) {
+                Ok(_) => return Ok(()),
+                Err(e) if is_busy(&e) && attempt + 1 < max_attempts => {
+                    sleep_backoff(attempt);
+                }
+                Err(e) => return Err(BrainError::Sqlite(e)),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn schema_version(&self) -> Result<i64> {
+        let conn = self.connect()?;
+        Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+    }
+
+    pub fn quick_check(&self) -> Result<(bool, String)> {
+        let conn = self.connect()?;
+        let msg: String = conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+        Ok((msg.eq_ignore_ascii_case("ok"), msg))
+    }
+
+    pub fn resolve_source_id(conn: &Connection, source: &str) -> Result<Option<i64>> {
+        let id = conn
+            .query_row(
+                "SELECT id FROM sources WHERE name = ?1",
+                params![source],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(id)
+    }
+
+    pub fn ensure_named_source(
+        tx: &Transaction<'_>,
+        name: &str,
+        kind: SourceKind,
+        root_path: &str,
+    ) -> Result<i64> {
+        if let Some(id) = Self::resolve_source_id(tx, name)? {
+            tx.execute(
+                "UPDATE sources SET root_path = ?2 WHERE id = ?1",
+                params![id, root_path],
+            )?;
+            return Ok(id);
+        }
+        tx.execute(
+            "INSERT INTO sources(name, kind, root_path, last_indexed_at) VALUES (?1, ?2, ?3, 0)",
+            params![name, kind.as_str(), root_path],
+        )?;
+        Ok(tx.last_insert_rowid())
+    }
+
+    pub fn list_source_statuses(&self) -> Result<Vec<SourceStatus>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT
+                s.id, s.name, s.kind, s.root_path, s.last_indexed_at,
+                (SELECT COUNT(*) FROM files f WHERE f.source_id = s.id) AS file_cnt,
+                (SELECT COUNT(*) FROM pages p WHERE p.source_id = s.id) AS page_cnt,
+                (SELECT COUNT(*) FROM symbols sy WHERE sy.source_id = s.id) AS sym_cnt,
+                (SELECT COUNT(*) FROM symbol_edges e WHERE e.source_id = s.id) AS edge_cnt
+             FROM sources s
+             ORDER BY s.kind DESC, s.name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let kind_str: String = row.get(2)?;
+            Ok(SourceStatus {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                kind: SourceKind::parse(&kind_str),
+                root_path: row.get(3)?,
+                last_indexed_at: row.get(4)?,
+                files: row.get(5)?,
+                pages: row.get(6)?,
+                symbols: row.get(7)?,
+                edges: row.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+}
+
+fn is_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
+fn sleep_backoff(attempt: usize) {
+    let base_ms = (15u64 * (attempt as u64 + 1)).min(250);
+    let jitter_ms = (std::process::id() as u64 + attempt as u64 * 7) % 23;
+    thread::sleep(Duration::from_millis(base_ms + jitter_ms));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn opens_wal_and_migrates_idempotently() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("brain.db");
+        let vault = tmp.path().join("vault");
+        let db = Db::open(db_path.clone(), &vault).unwrap();
+        assert_eq!(db.schema_version().unwrap(), schema::SCHEMA_VERSION);
+        let (ok, msg) = db.quick_check().unwrap();
+        assert!(ok, "quick_check failed: {msg}");
+
+        // Reopen idempotently
+        let db2 = Db::open(db_path, &vault).unwrap();
+        let sources = db2.list_source_statuses().unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].name, VAULT_SOURCE_NAME);
+    }
+}

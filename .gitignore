@@ -1,0 +1,7 @@
+/target
+/.worktrees
+**/*.rs.bk
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
