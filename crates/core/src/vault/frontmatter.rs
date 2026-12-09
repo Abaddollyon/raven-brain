@@ -1,4 +1,4 @@
-use crate::types::PageKind;
+use crate::types::{PageKind, TaintLevel};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
@@ -10,6 +10,8 @@ pub struct Frontmatter {
     pub tags: Vec<String>,
     pub source: Option<String>,
     pub summary: Option<String>,
+    pub taint: Option<TaintLevel>,
+    pub pinned: bool,
     pub extra: BTreeMap<String, String>,
 }
 
@@ -34,6 +36,12 @@ impl Frontmatter {
         }
         if let Some(ref summary) = self.summary {
             map.insert("summary".into(), Value::String(summary.clone()));
+        }
+        if let Some(taint) = self.taint {
+            map.insert("taint".into(), Value::String(taint.as_str().to_string()));
+        }
+        if self.pinned {
+            map.insert("pinned".into(), Value::Bool(true));
         }
         for (k, v) in &self.extra {
             map.insert(k.clone(), Value::String(v.clone()));
@@ -198,6 +206,16 @@ fn parse_yaml_block(block: &str) -> Option<Frontmatter> {
                 for tag in parse_inline_list_or_scalar(val_clean) {
                     push_unique_tag(&mut fm.tags, tag);
                 }
+            }
+            "taint" => {
+                let s = parse_scalar(val_clean);
+                if !s.is_empty() {
+                    fm.taint = Some(TaintLevel::parse(&s));
+                }
+            }
+            "pinned" => {
+                let s = parse_scalar(val_clean);
+                fm.pinned = matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes");
             }
             other => {
                 let s = if val_clean.starts_with('[') && val_clean.ends_with(']') {
@@ -419,10 +437,20 @@ pub fn serialize_frontmatter(fm: &Frontmatter) -> String {
         out.push_str(&format_yaml_scalar(summary));
         out.push('\n');
     }
+    if let Some(taint) = fm.taint
+        && taint != TaintLevel::User
+    {
+        out.push_str("taint: ");
+        out.push_str(taint.as_str());
+        out.push('\n');
+    }
+    if fm.pinned {
+        out.push_str("pinned: true\n");
+    }
     for (k, v) in &fm.extra {
         if matches!(
             k.as_str(),
-            "title" | "kind" | "source" | "tags" | "summary"
+            "title" | "kind" | "source" | "tags" | "summary" | "taint" | "pinned"
         ) {
             continue;
         }
@@ -507,6 +535,7 @@ mod tests {
             source: Some("raven-brain".into()),
             summary: Some("Use WAL mode with \"BEGIN IMMEDIATE\"".into()),
             extra,
+            ..Default::default()
         };
         let rendered = render_markdown(&fm, "# Overview\n\nBody text here.\n");
         let (parsed, body, start_line) = parse_frontmatter(&rendered);

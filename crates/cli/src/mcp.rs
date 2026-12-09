@@ -1,5 +1,5 @@
 use raven_brain_core::Brain;
-use raven_brain_core::error::Result;
+use raven_brain_core::error::{BrainError, Result};
 use raven_brain_core::types::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -339,6 +339,14 @@ struct McpRememberArgs {
     #[serde(alias = "page")]
     page_slug: Option<String>,
     confidence: Option<f64>,
+    #[serde(default)]
+    taint: Option<TaintLevel>,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    admission_mode: Option<AdmissionMode>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -394,18 +402,27 @@ fn dispatch_tool(
             {
                 return Err("invalid argument: `confidence` must be between 0.0 and 1.0".into());
             }
-            let res = brain
-                .remember(RememberParams {
-                    subject: a.subject,
-                    predicate: a.predicate,
-                    object: a.object,
-                    rationale: a.rationale,
-                    source: a.source,
-                    page_slug: a.page_slug,
-                    confidence: a.confidence,
-                })
-                .map_err(|e| e.to_string())?;
-            to_compact_json(&res)
+            match brain.remember(RememberParams {
+                subject: a.subject,
+                predicate: a.predicate,
+                object: a.object,
+                rationale: a.rationale,
+                source: a.source,
+                page_slug: a.page_slug,
+                confidence: a.confidence,
+                taint: a.taint,
+                pinned: a.pinned,
+                force: a.force,
+                admission_mode: a.admission_mode,
+            }) {
+                Ok(res) => to_compact_json(&res),
+                Err(BrainError::AdmissionRejected { score, reason }) => to_compact_json(&json!({
+                    "admitted": false,
+                    "score": score,
+                    "reason": reason
+                })),
+                Err(e) => Err(e.to_string()),
+            }
         }
         "forget" => {
             let p: ForgetParams = parse_args(args)?;
@@ -426,8 +443,15 @@ fn dispatch_tool(
             let p: PutPageParams = parse_args(args)?;
             require_non_empty("slug", &p.slug)?;
             require_non_empty("title", &p.title)?;
-            let res = brain.put_page(p).map_err(|e| e.to_string())?;
-            to_compact_json(&res)
+            match brain.put_page(p) {
+                Ok(res) => to_compact_json(&res),
+                Err(BrainError::AdmissionRejected { score, reason }) => to_compact_json(&json!({
+                    "admitted": false,
+                    "score": score,
+                    "reason": reason
+                })),
+                Err(e) => Err(e.to_string()),
+            }
         }
         "list_pages" => {
             let p: ListPagesParams = parse_args(args)?;
@@ -507,8 +531,11 @@ pub fn tools_list_result() -> Value {
                         "source": { "type": "string" },
                         "kind": { "type": "string", "description": "chunk|symbol|fact|note|decision|doc|entity" },
                         "lang": { "type": "string" },
-                        "limit": { "type": "integer", "minimum": 1 },
-                        "snippet_chars": { "type": "integer", "minimum": 64 }
+                        "limit": { "type": "integer", "description": "Max hits (>=1)" },
+                        "snippet_chars": { "type": "integer", "description": "Max snippet chars (>=64)" },
+                        "taint": { "type": "string", "enum": ["user", "derived", "external", "untrusted"] },
+                        "exclude_untrusted": { "type": "boolean" },
+                        "half_life_days": { "type": "number", "description": "Freshness decay half-life in days (0 disables)" }
                     },
                     "required": ["query"]
                 }
@@ -522,7 +549,10 @@ pub fn tools_list_result() -> Value {
                         "query": { "type": "string" },
                         "source": { "type": "string" },
                         "include_superseded": { "type": "boolean" },
-                        "limit": { "type": "integer", "minimum": 1 }
+                        "limit": { "type": "integer", "description": "Max items (>=1)" },
+                        "taint": { "type": "string", "enum": ["user", "derived", "external", "untrusted"] },
+                        "exclude_untrusted": { "type": "boolean" },
+                        "half_life_days": { "type": "number", "description": "Freshness decay half-life in days (0 disables)" }
                     },
                     "required": ["query"]
                 }
@@ -539,7 +569,11 @@ pub fn tools_list_result() -> Value {
                         "rationale": { "type": "string" },
                         "source": { "type": "string" },
                         "page_slug": { "type": "string" },
-                        "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+                        "confidence": { "type": "number", "description": "Confidence in 0.0..1.0" },
+                        "taint": { "type": "string", "enum": ["user", "derived", "external", "untrusted"] },
+                        "pinned": { "type": "boolean", "description": "Exempt from freshness decay" },
+                        "force": { "type": "boolean", "description": "Bypass admission filter" },
+                        "admission_mode": { "type": "string", "enum": ["off", "warn", "enforce"] }
                     },
                     "required": ["subject", "predicate", "object"]
                 }
@@ -578,21 +612,27 @@ pub fn tools_list_result() -> Value {
                         "kind": { "type": "string", "enum": ["note", "decision", "doc", "entity"] },
                         "tags": { "type": "array", "items": { "type": "string" } },
                         "source": { "type": "string" },
-                        "summary": { "type": "string" }
+                        "summary": { "type": "string" },
+                        "taint": { "type": "string", "enum": ["user", "derived", "external", "untrusted"] },
+                        "pinned": { "type": "boolean", "description": "Exempt from freshness decay" },
+                        "force": { "type": "boolean", "description": "Bypass admission filter" },
+                        "admission_mode": { "type": "string", "enum": ["off", "warn", "enforce"] }
                     },
                     "required": ["slug", "title", "body"]
                 }
             },
             {
                 "name": "list_pages",
-                "description": "List vault pages filtered by source, kind, or tag.",
+                "description": "List vault pages filtered by source, kind, tag, or taint.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "source": { "type": "string" },
                         "kind": { "type": "string", "enum": ["note", "decision", "doc", "entity"] },
                         "tag": { "type": "string" },
-                        "limit": { "type": "integer", "minimum": 1 }
+                        "taint": { "type": "string", "enum": ["user", "derived", "external", "untrusted"] },
+                        "exclude_untrusted": { "type": "boolean" },
+                        "limit": { "type": "integer", "description": "Max pages (>=1)" }
                     }
                 }
             },
@@ -615,7 +655,7 @@ pub fn tools_list_result() -> Value {
                     "properties": {
                         "symbol": { "type": "string" },
                         "source": { "type": "string" },
-                        "limit": { "type": "integer", "minimum": 1 }
+                        "limit": { "type": "integer", "description": "Max results (>=1)" }
                     },
                     "required": ["symbol"]
                 }
@@ -628,7 +668,7 @@ pub fn tools_list_result() -> Value {
                     "properties": {
                         "symbol": { "type": "string" },
                         "source": { "type": "string" },
-                        "limit": { "type": "integer", "minimum": 1 }
+                        "limit": { "type": "integer", "description": "Max results (>=1)" }
                     },
                     "required": ["symbol"]
                 }
@@ -641,8 +681,8 @@ pub fn tools_list_result() -> Value {
                     "properties": {
                         "symbol": { "type": "string" },
                         "source": { "type": "string" },
-                        "depth": { "type": "integer", "minimum": 1, "maximum": 5 },
-                        "limit": { "type": "integer", "minimum": 1 }
+                        "depth": { "type": "integer", "description": "Graph depth 1..5" },
+                        "limit": { "type": "integer", "description": "Max nodes (>=1)" }
                     },
                     "required": ["symbol"]
                 }
@@ -655,8 +695,8 @@ pub fn tools_list_result() -> Value {
                     "properties": {
                         "symbol": { "type": "string" },
                         "source": { "type": "string" },
-                        "depth": { "type": "integer", "minimum": 1, "maximum": 5 },
-                        "limit": { "type": "integer", "minimum": 1 }
+                        "depth": { "type": "integer", "description": "Graph depth 1..5" },
+                        "limit": { "type": "integer", "description": "Max nodes (>=1)" }
                     },
                     "required": ["symbol"]
                 }
@@ -670,7 +710,7 @@ pub fn tools_list_result() -> Value {
                         "from": { "type": "string" },
                         "to": { "type": "string" },
                         "source": { "type": "string" },
-                        "max_depth": { "type": "integer", "minimum": 1, "maximum": 8 }
+                        "max_depth": { "type": "integer", "description": "Max path depth 1..8" }
                     },
                     "required": ["from", "to"]
                 }
@@ -683,7 +723,7 @@ pub fn tools_list_result() -> Value {
                     "properties": {
                         "target": { "type": "string", "description": "Symbol name or relative file path" },
                         "source": { "type": "string" },
-                        "depth": { "type": "integer", "minimum": 1, "maximum": 5 }
+                        "depth": { "type": "integer", "description": "Graph depth 1..5" }
                     },
                     "required": ["target"]
                 }
@@ -829,12 +869,101 @@ mod tests {
     }
 
     #[test]
-    fn tool_schema_bounds_match_core() {
+    fn tool_schemas_conform_to_strict_subset_and_describe_bounds() {
+        let allowed_keys = [
+            "type",
+            "oneOf",
+            "properties",
+            "required",
+            "additionalProperties",
+            "items",
+            "enum",
+            "const",
+            "description",
+            "title",
+            "default",
+            "examples",
+        ];
+
+        fn check_node(node: &Value, allowed: &[&str], path: &str) {
+            let obj = node.as_object().expect("schema node must be object");
+            for (k, v) in obj {
+                assert!(
+                    allowed.contains(&k.as_str()),
+                    "unsupported JSON Schema keyword `{k}` at {path}"
+                );
+                if k == "properties" {
+                    for (prop, sub) in v.as_object().expect("properties object") {
+                        check_node(sub, allowed, &format!("{path}.properties.{prop}"));
+                    }
+                } else if k == "items" {
+                    check_node(v, allowed, &format!("{path}.items"));
+                } else if k == "oneOf" {
+                    for (idx, sub) in v.as_array().expect("oneOf array").iter().enumerate() {
+                        check_node(sub, allowed, &format!("{path}.oneOf[{idx}]"));
+                    }
+                }
+            }
+        }
+
         let list = tools_list_result();
         let tools = list["tools"].as_array().unwrap();
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            check_node(&tool["inputSchema"], &allowed_keys, name);
+        }
+
         let search = tools.iter().find(|t| t["name"] == "search").unwrap();
-        assert_eq!(search["inputSchema"]["properties"]["snippet_chars"]["minimum"], 64);
+        assert!(
+            search["inputSchema"]["properties"]["snippet_chars"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("64")
+        );
         let flow = tools.iter().find(|t| t["name"] == "code_flow").unwrap();
-        assert_eq!(flow["inputSchema"]["properties"]["max_depth"]["maximum"], 8);
+        assert!(
+            flow["inputSchema"]["properties"]["max_depth"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("8")
+        );
+    }
+
+    #[test]
+    fn mcp_supports_taint_pin_and_admission_enforce_or_force() {
+        let tmp = TempDir::new().unwrap();
+        let brain = Brain::open(Some(tmp.path().to_path_buf())).unwrap();
+
+        // Low-signal noise rejected cleanly in enforce mode (returns structured JSON, not RPC crash)
+        let rej = handle_line(
+            &brain,
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"remember","arguments":{"subject":"chat","predicate":"said","object":"ok","taint":"untrusted","admission_mode":"enforce"}}}"#,
+        )
+        .unwrap();
+        let rej_text = rej["result"]["content"][0]["text"].as_str().unwrap();
+        let rej_val: Value = serde_json::from_str(rej_text).unwrap();
+        assert_eq!(rej_val["admitted"], false);
+
+        // Explicit force bypass admits even in enforce mode and persists taint + pinned
+        let ok = handle_line(
+            &brain,
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"remember","arguments":{"subject":"lease","predicate":"notice_period","object":"60 days written notice","taint":"untrusted","pinned":true,"admission_mode":"enforce","force":true}}}"#,
+        )
+        .unwrap();
+        let ok_text = ok["result"]["content"][0]["text"].as_str().unwrap();
+        let ok_val: Value = serde_json::from_str(ok_text).unwrap();
+        assert_eq!(ok_val["fact"]["taint"], "untrusted");
+        assert_eq!(ok_val["fact"]["pinned"], true);
+
+        // Recall with exclude_untrusted filters out the untrusted fact
+        let filtered = handle_line(
+            &brain,
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"recall","arguments":{"query":"lease notice_period","exclude_untrusted":true}}}"#,
+        )
+        .unwrap();
+        let filtered_val: Value =
+            serde_json::from_str(filtered["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert!(filtered_val["facts"].as_array().unwrap().is_empty());
     }
 }

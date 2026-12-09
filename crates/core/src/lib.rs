@@ -1,3 +1,4 @@
+pub mod admission;
 pub mod code;
 pub mod config;
 pub mod db;
@@ -87,7 +88,7 @@ impl Brain {
     // -----------------------------------------------------------------------
 
     pub fn put_page(&self, params: PutPageParams) -> Result<PageSummary> {
-        vault::put_page(&self.db, &self.vault_dir, params)
+        vault::put_page_with_config(&self.db, &self.vault_dir, &self.config, params)
     }
 
     pub fn get_page(&self, slug: &str) -> Result<PageDetail> {
@@ -111,7 +112,7 @@ impl Brain {
     // -----------------------------------------------------------------------
 
     pub fn remember(&self, params: RememberParams) -> Result<RememberResult> {
-        facts::remember(&self.db, &self.vault_dir, params)
+        facts::remember_with_config(&self.db, &self.vault_dir, &self.config, params)
     }
 
     pub fn recall(&self, params: RecallParams) -> Result<RecallResponse> {

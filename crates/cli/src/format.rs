@@ -217,13 +217,21 @@ pub fn format_page_summary(p: &PageSummary) -> String {
     } else {
         format!(" tags=[{}]", p.tags.join(", "))
     };
+    let taint = if p.taint != TaintLevel::User {
+        format!(" taint={}", p.taint.as_str())
+    } else {
+        String::new()
+    };
+    let pin = if p.pinned { " [pinned]" } else { "" };
     let mut out = format!(
-        "page `{}` [{}] — {} (source={}, path={}){}",
+        "page `{}` [{}] — {} (source={}, path={}{}){}{}",
         p.slug,
         p.kind.as_str(),
         p.title,
         p.source,
         p.rel_path,
+        taint,
+        pin,
         tags
     );
     if !p.summary.is_empty() {
@@ -467,11 +475,19 @@ pub fn format_code_blast(r: &CodeBlastResponse) -> String {
 }
 
 fn format_fact_line(f: &FactRecord) -> String {
+    let taint_tag = if f.taint != TaintLevel::User {
+        format!(" | taint:{}", f.taint.as_str())
+    } else {
+        String::new()
+    };
+    let pin_tag = if f.pinned { " | pinned" } else { "" };
     let mut s = format!(
-        "#{} [{} | {}] {} | {} | {} (conf={:.2})",
+        "#{} [{} | {}{}{}] {} | {} | {} (conf={:.2})",
         f.id,
         f.status.as_str(),
         f.source,
+        taint_tag,
+        pin_tag,
         f.subject,
         f.predicate,
         f.object,

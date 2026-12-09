@@ -161,7 +161,7 @@ fn mcp_stdio_full_lifecycle() {
         .as_str()
         .expect("status text");
     let status_json: Value = serde_json::from_str(status_text).expect("compact status JSON");
-    assert_eq!(status_json["schema_version"], 1);
+    assert_eq!(status_json["schema_version"], 2);
     assert_eq!(status_json["total_sources"], 1);
 
     // 6. tools/call: list_pages
@@ -368,7 +368,7 @@ fn cli_init_status_and_doctor_smoke() {
     assert!(human_status.status.success());
     let human_text = String::from_utf8_lossy(&human_status.stdout);
     assert!(human_text.contains("raven-brain status"));
-    assert!(human_text.contains("schema v1"));
+    assert!(human_text.contains("schema v2"));
 
     // Doctor check
     let doc_out = Command::new(BIN)
@@ -808,14 +808,26 @@ fn mcp_protocol_hardening_regression() {
     assert_eq!(list_resp["id"], "list-bounds");
     let tools = list_resp["result"]["tools"].as_array().unwrap();
     let search_tool = tools.iter().find(|t| t["name"] == "search").unwrap();
-    assert_eq!(
-        search_tool["inputSchema"]["properties"]["snippet_chars"]["minimum"],
-        64
+    assert!(
+        search_tool["inputSchema"]["properties"]["snippet_chars"]["minimum"].is_null(),
+        "minimum must be omitted for strict JSON Schema subset compatibility"
+    );
+    assert!(
+        search_tool["inputSchema"]["properties"]["snippet_chars"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("64")
     );
     let flow_tool = tools.iter().find(|t| t["name"] == "code_flow").unwrap();
-    assert_eq!(
-        flow_tool["inputSchema"]["properties"]["max_depth"]["maximum"],
-        8
+    assert!(
+        flow_tool["inputSchema"]["properties"]["max_depth"]["maximum"].is_null(),
+        "maximum must be omitted for strict JSON Schema subset compatibility"
+    );
+    assert!(
+        flow_tool["inputSchema"]["properties"]["max_depth"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("8")
     );
 
     // 5. Oversized line (> 16 MiB) returns -32600 without OOMing/crashing, then recovers cleanly.

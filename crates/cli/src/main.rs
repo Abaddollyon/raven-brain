@@ -107,6 +107,18 @@ enum Command {
         /// Maximum snippet length in characters
         #[arg(long)]
         snippet_chars: Option<usize>,
+
+        /// Filter by security taint label (user|derived|external|untrusted)
+        #[arg(long)]
+        taint: Option<String>,
+
+        /// Exclude untrusted memories from search hits
+        #[arg(long)]
+        exclude_untrusted: bool,
+
+        /// Freshness decay half-life in days (0 disables decay)
+        #[arg(long)]
+        half_life_days: Option<f64>,
     },
 
     /// Recall structured facts and related context chunks for a topic
@@ -125,6 +137,18 @@ enum Command {
         /// Maximum number of facts/chunks to return
         #[arg(long)]
         limit: Option<usize>,
+
+        /// Filter by security taint label (user|derived|external|untrusted)
+        #[arg(long)]
+        taint: Option<String>,
+
+        /// Exclude untrusted memories
+        #[arg(long)]
+        exclude_untrusted: bool,
+
+        /// Freshness decay half-life in days (0 disables decay)
+        #[arg(long)]
+        half_life_days: Option<f64>,
     },
 
     /// Store a structured subject/predicate/object fact
@@ -156,6 +180,22 @@ enum Command {
         /// Confidence score in [0.0, 1.0]
         #[arg(long)]
         confidence: Option<f64>,
+
+        /// Security taint label (user|derived|external|untrusted)
+        #[arg(long)]
+        taint: Option<String>,
+
+        /// Pin fact so it never decays in ranking
+        #[arg(long)]
+        pinned: bool,
+
+        /// Bypass admission filter
+        #[arg(long)]
+        force: bool,
+
+        /// Admission mode override (off|warn|enforce)
+        #[arg(long)]
+        admission_mode: Option<String>,
     },
 
     /// Soft-forget a fact by ID and/or delete a vault page by slug
@@ -254,6 +294,22 @@ enum PageCommand {
         /// Optional short summary
         #[arg(long)]
         summary: Option<String>,
+
+        /// Security taint label (user|derived|external|untrusted)
+        #[arg(long)]
+        taint: Option<String>,
+
+        /// Pin page so it never decays in ranking
+        #[arg(long)]
+        pinned: bool,
+
+        /// Bypass admission filter
+        #[arg(long)]
+        force: bool,
+
+        /// Admission mode override (off|warn|enforce)
+        #[arg(long)]
+        admission_mode: Option<String>,
     },
 
     /// List vault pages
@@ -269,6 +325,14 @@ enum PageCommand {
         /// Filter by tag
         #[arg(long)]
         tag: Option<String>,
+
+        /// Filter by security taint label (user|derived|external|untrusted)
+        #[arg(long)]
+        taint: Option<String>,
+
+        /// Exclude untrusted pages
+        #[arg(long)]
+        exclude_untrusted: bool,
 
         /// Maximum number of pages
         #[arg(long)]
@@ -490,6 +554,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             lang,
             limit,
             snippet_chars,
+            taint,
+            exclude_untrusted,
+            half_life_days,
         } => {
             let brain = Brain::open(home)?;
             let res = brain.search(SearchParams {
@@ -499,6 +566,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 lang,
                 limit,
                 snippet_chars,
+                exclude_untrusted,
+                taint: taint.as_deref().map(TaintLevel::parse),
+                half_life_days,
             })?;
             emit(json_mode, &res, format::format_search)?;
             Ok(ExitCode::SUCCESS)
@@ -509,6 +579,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             source,
             include_superseded,
             limit,
+            taint,
+            exclude_untrusted,
+            half_life_days,
         } => {
             let brain = Brain::open(home)?;
             let res = brain.recall(RecallParams {
@@ -516,6 +589,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 source,
                 include_superseded,
                 limit,
+                exclude_untrusted,
+                taint: taint.as_deref().map(TaintLevel::parse),
+                half_life_days,
             })?;
             emit(json_mode, &res, format::format_recall)?;
             Ok(ExitCode::SUCCESS)
@@ -529,6 +605,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
             source,
             page,
             confidence,
+            taint,
+            pinned,
+            force,
+            admission_mode,
         } => {
             if let Some(c) = confidence
                 && (!c.is_finite() || !(0.0..=1.0).contains(&c))
@@ -546,6 +626,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 source,
                 page_slug: page,
                 confidence,
+                taint: taint.as_deref().map(TaintLevel::parse),
+                pinned,
+                force,
+                admission_mode: admission_mode.as_deref().map(AdmissionMode::parse),
             })?;
             emit(json_mode, &res, format::format_remember)?;
             Ok(ExitCode::SUCCESS)
@@ -574,6 +658,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     tags,
                     source,
                     summary,
+                    taint,
+                    pinned,
+                    force,
+                    admission_mode,
                 } => {
                     let body = read_page_body(body, file)?;
                     let res = brain.put_page(PutPageParams {
@@ -584,6 +672,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         tags,
                         source,
                         summary,
+                        taint: taint.as_deref().map(TaintLevel::parse),
+                        pinned,
+                        force,
+                        admission_mode: admission_mode.as_deref().map(AdmissionMode::parse),
                     })?;
                     emit(json_mode, &res, format::format_page_summary)?;
                 }
@@ -591,6 +683,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     source,
                     kind,
                     tag,
+                    taint,
+                    exclude_untrusted,
                     limit,
                 } => {
                     let res = brain.list_pages(ListPagesParams {
@@ -598,6 +692,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         kind: kind.map(Into::into),
                         tag,
                         limit,
+                        taint: taint.as_deref().map(TaintLevel::parse),
+                        exclude_untrusted,
                     })?;
                     emit(json_mode, &res, |pages| format::format_page_list(pages))?;
                 }
