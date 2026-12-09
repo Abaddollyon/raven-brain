@@ -114,10 +114,7 @@ fn scan_wikilinks(body: &str, excluded: &[Range<usize>]) -> Vec<(String, usize)>
                 if !raw_inner.contains('\n') && !raw_inner.contains('[') {
                     let target = raw_inner.split('|').next().unwrap_or("").trim();
                     let target = target.split('#').next().unwrap_or("").trim();
-                    let target = target
-                        .strip_suffix(".md")
-                        .or_else(|| target.strip_suffix(".markdown"))
-                        .unwrap_or(target);
+                    let target = strip_markdown_ext_ci(target).unwrap_or(target);
                     if let Ok(slug) = normalize_slug(target) {
                         results.push((slug, start));
                     }
@@ -151,11 +148,19 @@ fn parse_markdown_link_slug(dest: &str) -> Option<String> {
     let without_query = without_frag.split('?').next().unwrap_or("");
     let cleaned = without_query.strip_prefix("./").unwrap_or(without_query);
 
-    // Only treat `.md` / `.markdown` links as vault/doc markdown links.
-    let stem = cleaned
-        .strip_suffix(".md")
-        .or_else(|| cleaned.strip_suffix(".markdown"))?;
+    // Only treat `.md` / `.markdown` links as vault/doc markdown links (case-insensitive).
+    let stem = strip_markdown_ext_ci(cleaned)?;
     normalize_slug(stem).ok()
+}
+
+fn strip_markdown_ext_ci(s: &str) -> Option<&str> {
+    if s.len() > 9 && s[s.len() - 9..].eq_ignore_ascii_case(".markdown") {
+        Some(&s[..s.len() - 9])
+    } else if s.len() > 3 && s[s.len() - 3..].eq_ignore_ascii_case(".md") {
+        Some(&s[..s.len() - 3])
+    } else {
+        None
+    }
 }
 
 /// Detect whether an inline backtick code span looks like a code symbol reference:

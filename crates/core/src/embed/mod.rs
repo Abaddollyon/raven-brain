@@ -7,7 +7,8 @@ use crate::error::{BrainError, Result};
 use crate::text::now_unix;
 use crate::types::{EmbedParams, EmbedReport};
 use rusqlite::{Connection, params};
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 use std::time::Instant;
 
 pub use http::{HttpEmbedder, NoopEmbedder, build_embedder};
@@ -32,6 +33,36 @@ pub struct VectorHit {
     pub score: f64,
 }
 
+/// Min-heap wrapper so `BinaryHeap` retains only the top-K highest-scoring hits in `O(K)` memory.
+/// Ordering puts the WORST hit (lowest score, or on tie largest `(target_kind, target_id)`) at top.
+#[derive(Debug, Clone)]
+struct MinScoredHit(VectorHit);
+
+impl PartialEq for MinScoredHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for MinScoredHit {}
+
+impl PartialOrd for MinScoredHit {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MinScoredHit {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .0
+            .score
+            .total_cmp(&self.0.score)
+            .then_with(|| self.0.target_kind.cmp(&other.0.target_kind))
+            .then_with(|| self.0.target_id.cmp(&other.0.target_id))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PendingItem {
     target_kind: &'static str,
@@ -42,7 +73,8 @@ struct PendingItem {
 }
 
 /// Embed all pending chunks, active facts, and symbols using the configured embedder.
-/// Skips items whose `content_hash` already matches unless `params.force` is set.
+/// Skips items whose `content_hash` already matches without materializing unchanged texts
+/// unless `params.force` is set.
 pub fn embed_pending(
     db: &Db,
     config: &EmbeddingConfig,
@@ -79,37 +111,19 @@ pub fn embed_pending_with(
     let model = embedder.model_name().to_string();
     let provider = embedder.provider_name().to_string();
 
-    let (source_filter_id, items, existing_hashes) = {
+    let (to_embed, items_skipped) = {
         let conn = db.connect()?;
-        let source_filter_id = match params.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(src) => {
-                let id = Db::resolve_source_id(&conn, src)?
-                    .ok_or_else(|| BrainError::NotFound(format!("source `{src}`")))?;
-                Some(id)
-            }
-            None => None,
-        };
-        let items = collect_embeddable_items(&conn, source_filter_id)?;
-        let existing_hashes = load_existing_hashes(&conn, &model, source_filter_id)?;
-        (source_filter_id, items, existing_hashes)
+        let source_filter_id =
+            match params.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(src) => {
+                    let id = Db::resolve_source_id(&conn, src)?
+                        .ok_or_else(|| BrainError::NotFound(format!("source `{src}`")))?;
+                    Some(id)
+                }
+                None => None,
+            };
+        collect_pending_items(&conn, &model, source_filter_id, params.force)?
     };
-    let _ = source_filter_id;
-
-    let mut to_embed = Vec::new();
-    let mut items_skipped = 0usize;
-
-    for item in items {
-        let key = (item.target_kind.to_string(), item.target_id);
-        if !params.force
-            && existing_hashes
-                .get(&key)
-                .is_some_and(|h| h == &item.content_hash)
-        {
-            items_skipped += 1;
-            continue;
-        }
-        to_embed.push(item);
-    }
 
     let mut items_embedded = 0usize;
     let batch_sz = batch_size.max(1);
@@ -175,12 +189,11 @@ pub fn embed_pending_with(
     })
 }
 
-/// Quickly check whether any embeddings exist for `model` (and optional `source_id`).
-pub fn has_embeddings(db: &Db, model: &str, source_id: Option<i64>) -> Result<bool> {
+/// Quickly check whether any embeddings exist for `model` (and optional `source_id`) on an existing connection.
+pub fn has_embeddings_on(conn: &Connection, model: &str, source_id: Option<i64>) -> Result<bool> {
     if model.trim().is_empty() {
         return Ok(false);
     }
-    let conn = db.connect()?;
     let exists: i64 = match source_id {
         Some(sid) => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM embeddings WHERE model = ?1 AND source_id = ?2 LIMIT 1)",
@@ -196,10 +209,16 @@ pub fn has_embeddings(db: &Db, model: &str, source_id: Option<i64>) -> Result<bo
     Ok(exists != 0)
 }
 
-/// In-process SIMD-friendly cosine scan over stored embeddings scoped by `model`,
-/// optional `source_id`, and optional `target_kind`.
-pub fn vector_search(
-    db: &Db,
+/// Quickly check whether any embeddings exist for `model` (and optional `source_id`).
+pub fn has_embeddings(db: &Db, model: &str, source_id: Option<i64>) -> Result<bool> {
+    let conn = db.connect()?;
+    has_embeddings_on(&conn, model, source_id)
+}
+
+/// In-process SIMD-friendly cosine scan over stored embeddings on an existing SQLite connection,
+/// maintaining a bounded top-K `BinaryHeap` (`O(limit)` memory).
+pub fn vector_search_on(
+    conn: &Connection,
     model: &str,
     query_vec: &[f32],
     source_id: Option<i64>,
@@ -214,7 +233,6 @@ pub fn vector_search(
         return Ok(Vec::new());
     }
 
-    let conn = db.connect()?;
     let mut sql = String::from(
         "SELECT target_kind, target_id, source_id, quant, vector
          FROM embeddings
@@ -236,232 +254,302 @@ pub fn vector_search(
 
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(sql_params))?;
-    let mut hits = Vec::new();
+    let mut heap: BinaryHeap<MinScoredHit> = BinaryHeap::with_capacity(limit.min(1024) + 1);
 
     while let Some(row) = rows.next()? {
-        let kind: String = row.get(0)?;
+        let kind: &str = row.get_ref(0)?.as_str().unwrap_or("");
         let target_id: i64 = row.get(1)?;
         let sid: i64 = row.get(2)?;
-        let quant: String = row.get(3)?;
-        let blob: Vec<u8> = row.get(4)?;
+        let quant: &str = row.get_ref(3)?.as_str().unwrap_or("f32");
+        let blob: &[u8] = row.get_ref(4)?.as_blob().unwrap_or(&[]);
 
-        let sim = match quant.as_str() {
-            "i8" => cosine_f32_with_blob_i8(query_vec, query_norm, &blob),
-            _ => cosine_f32_with_blob_f32(query_vec, query_norm, &blob),
+        let sim = match quant {
+            "i8" => cosine_f32_with_blob_i8(query_vec, query_norm, blob),
+            _ => cosine_f32_with_blob_f32(query_vec, query_norm, blob),
         };
 
         if sim > 0.0 && sim.is_finite() {
-            hits.push(VectorHit {
-                target_kind: kind,
-                target_id,
-                source_id: sid,
-                score: sim as f64,
-            });
+            let score = sim as f64;
+            if heap.len() < limit {
+                heap.push(MinScoredHit(VectorHit {
+                    target_kind: kind.to_string(),
+                    target_id,
+                    source_id: sid,
+                    score,
+                }));
+            } else if let Some(worst) = heap.peek() {
+                let is_better = score
+                    .total_cmp(&worst.0.score)
+                    .then_with(|| worst.0.target_kind.as_str().cmp(kind))
+                    .then_with(|| worst.0.target_id.cmp(&target_id))
+                    == Ordering::Greater;
+                if is_better {
+                    heap.pop();
+                    heap.push(MinScoredHit(VectorHit {
+                        target_kind: kind.to_string(),
+                        target_id,
+                        source_id: sid,
+                        score,
+                    }));
+                }
+            }
         }
     }
 
-    hits.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.target_kind.cmp(&b.target_kind))
-            .then_with(|| a.target_id.cmp(&b.target_id))
-    });
-    hits.truncate(limit);
-    Ok(hits)
+    // `into_sorted_vec()` sorts ascending by `MinScoredHit::cmp`, which yields highest score first.
+    Ok(heap.into_sorted_vec().into_iter().map(|e| e.0).collect())
 }
 
-fn collect_embeddable_items(
-    conn: &Connection,
-    source_filter_id: Option<i64>,
-) -> Result<Vec<PendingItem>> {
-    let mut items = Vec::new();
-
-    // 1. Chunks
-    {
-        let mut sql = String::from(
-            "SELECT id, source_id, title, heading_path, content FROM chunks",
-        );
-        if source_filter_id.is_some() {
-            sql.push_str(" WHERE source_id = ?1");
-        }
-        sql.push_str(" ORDER BY id ASC");
-        let mut stmt = conn.prepare(&sql)?;
-        let mut push_row = |id: i64, sid: i64, title: String, heading: String, content: String| {
-            let mut text = String::new();
-            if !title.is_empty() {
-                text.push_str(&title);
-                text.push('\n');
-            }
-            if !heading.is_empty() {
-                text.push_str(&heading);
-                text.push('\n');
-            }
-            text.push_str(&content);
-            let text = truncate_chars(&text, MAX_EMBED_TEXT_CHARS);
-            let content_hash = blake3::hash(text.as_bytes()).to_hex().to_string();
-            items.push(PendingItem {
-                target_kind: "chunk",
-                target_id: id,
-                source_id: sid,
-                text,
-                content_hash,
-            });
-        };
-        if let Some(sid) = source_filter_id {
-            let mut rows = stmt.query(params![sid])?;
-            while let Some(r) = rows.next()? {
-                push_row(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
-            }
-        } else {
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                push_row(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
-            }
-        }
-    }
-
-    // 2. Active facts
-    {
-        let mut sql = String::from(
-            "SELECT id, source_id, subject, predicate, object, rationale
-             FROM facts
-             WHERE status = 'active'",
-        );
-        if source_filter_id.is_some() {
-            sql.push_str(" AND source_id = ?1");
-        }
-        sql.push_str(" ORDER BY id ASC");
-        let mut stmt = conn.prepare(&sql)?;
-        let mut push_row =
-            |id: i64, sid: i64, subj: String, pred: String, obj: String, rat: String| {
-                let text = if rat.is_empty() {
-                    format!("{subj} {pred} {obj}")
-                } else {
-                    format!("{subj} {pred} {obj}. {rat}")
-                };
-                let text = truncate_chars(&text, MAX_EMBED_TEXT_CHARS);
-                let content_hash = blake3::hash(text.as_bytes()).to_hex().to_string();
-                items.push(PendingItem {
-                    target_kind: "fact",
-                    target_id: id,
-                    source_id: sid,
-                    text,
-                    content_hash,
-                });
-            };
-        if let Some(sid) = source_filter_id {
-            let mut rows = stmt.query(params![sid])?;
-            while let Some(r) = rows.next()? {
-                push_row(
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                );
-            }
-        } else {
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                push_row(
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                );
-            }
-        }
-    }
-
-    // 3. Symbols
-    {
-        let mut sql = String::from(
-            "SELECT id, source_id, kind, qualified_name, signature, doc_comment FROM symbols",
-        );
-        if source_filter_id.is_some() {
-            sql.push_str(" WHERE source_id = ?1");
-        }
-        sql.push_str(" ORDER BY id ASC");
-        let mut stmt = conn.prepare(&sql)?;
-        let mut push_row =
-            |id: i64, sid: i64, kind: String, qname: String, sig: String, doc: String| {
-                let mut text = format!("{kind} {qname}");
-                if !sig.is_empty() {
-                    text.push('\n');
-                    text.push_str(&sig);
-                }
-                if !doc.is_empty() {
-                    text.push('\n');
-                    text.push_str(&doc);
-                }
-                let text = truncate_chars(&text, MAX_EMBED_TEXT_CHARS);
-                let content_hash = blake3::hash(text.as_bytes()).to_hex().to_string();
-                items.push(PendingItem {
-                    target_kind: "symbol",
-                    target_id: id,
-                    source_id: sid,
-                    text,
-                    content_hash,
-                });
-            };
-        if let Some(sid) = source_filter_id {
-            let mut rows = stmt.query(params![sid])?;
-            while let Some(r) = rows.next()? {
-                push_row(
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                );
-            }
-        } else {
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                push_row(
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                );
-            }
-        }
-    }
-
-    Ok(items)
+/// In-process SIMD-friendly cosine scan over stored embeddings scoped by `model`,
+/// optional `source_id`, and optional `target_kind`.
+pub fn vector_search(
+    db: &Db,
+    model: &str,
+    query_vec: &[f32],
+    source_id: Option<i64>,
+    target_kind: Option<&str>,
+    limit: usize,
+) -> Result<Vec<VectorHit>> {
+    let conn = db.connect()?;
+    vector_search_on(&conn, model, query_vec, source_id, target_kind, limit)
 }
 
-fn load_existing_hashes(
+fn hash_parts(tag: &str, parts: &[&str]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(tag.as_bytes());
+    for part in parts {
+        hasher.update(&[0u8]);
+        hasher.update(part.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Collect ONLY items whose `content_hash` does not match `embeddings`, avoiding reading
+/// `chunks.content` or allocating text strings for unchanged rows.
+fn collect_pending_items(
     conn: &Connection,
     model: &str,
     source_filter_id: Option<i64>,
-) -> Result<HashMap<(String, i64), String>> {
-    let mut map = HashMap::new();
-    let mut sql = String::from(
-        "SELECT target_kind, target_id, content_hash FROM embeddings WHERE model = ?1",
-    );
-    if source_filter_id.is_some() {
-        sql.push_str(" AND source_id = ?2");
-    }
-    let mut stmt = conn.prepare(&sql)?;
-    if let Some(sid) = source_filter_id {
-        let mut rows = stmt.query(params![model, sid])?;
-        while let Some(r) = rows.next()? {
-            map.insert((r.get(0)?, r.get(1)?), r.get(2)?);
+    force: bool,
+) -> Result<(Vec<PendingItem>, usize)> {
+    let mut items = Vec::new();
+    let mut skipped = 0usize;
+
+    // 1. Chunks: check `(title, heading_path, c.blake3)` against `embeddings.content_hash` first
+    //    WITHOUT reading `chunks.content` for unchanged chunks!
+    let mut dirty_chunks: Vec<(i64, i64, String)> = Vec::new();
+    {
+        let mut sql = String::from(
+            "SELECT c.id, c.source_id, c.title, c.heading_path, c.blake3, e.content_hash
+             FROM chunks c
+             LEFT JOIN embeddings e
+               ON e.target_kind = 'chunk' AND e.target_id = c.id AND e.model = ?1",
+        );
+        if source_filter_id.is_some() {
+            sql.push_str(" WHERE c.source_id = ?2");
         }
-    } else {
-        let mut rows = stmt.query(params![model])?;
-        while let Some(r) = rows.next()? {
-            map.insert((r.get(0)?, r.get(1)?), r.get(2)?);
+        sql.push_str(" ORDER BY c.id ASC");
+
+        let mut stmt = conn.prepare(&sql)?;
+        let mut handle_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
+            let id: i64 = r.get(0)?;
+            let sid: i64 = r.get(1)?;
+            let title = r.get_ref(2)?.as_str().unwrap_or("");
+            let heading = r.get_ref(3)?.as_str().unwrap_or("");
+            let chunk_blake3 = r.get_ref(4)?.as_str().unwrap_or("");
+            let existing = r.get_ref(5)?.as_str_or_null()?;
+
+            let content_hash = hash_parts("chunk_v1", &[title, heading, chunk_blake3]);
+            if !force && existing.is_some_and(|h| h == content_hash) {
+                skipped += 1;
+            } else {
+                dirty_chunks.push((id, sid, content_hash));
+            }
+            Ok(())
+        };
+
+        if let Some(sid) = source_filter_id {
+            let mut rows = stmt.query(params![model, sid])?;
+            while let Some(r) = rows.next()? {
+                handle_row(r)?;
+            }
+        } else {
+            let mut rows = stmt.query(params![model])?;
+            while let Some(r) = rows.next()? {
+                handle_row(r)?;
+            }
         }
     }
-    Ok(map)
+
+    // Materialize `chunks.content` ONLY for dirty chunks.
+    if !dirty_chunks.is_empty() {
+        let mut hash_by_id: HashMap<i64, (i64, String)> = HashMap::with_capacity(dirty_chunks.len());
+        for (id, sid, h) in &dirty_chunks {
+            hash_by_id.insert(*id, (*sid, h.clone()));
+        }
+
+        for id_batch in dirty_chunks.chunks(200) {
+            let placeholders = vec!["?"; id_batch.len()].join(", ");
+            let sql = format!(
+                "SELECT id, title, heading_path, content
+                 FROM chunks
+                 WHERE id IN ({placeholders})
+                 ORDER BY id ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows =
+                stmt.query(rusqlite::params_from_iter(id_batch.iter().map(|(id, _, _)| *id)))?;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                let title = r.get_ref(1)?.as_str().unwrap_or("");
+                let heading = r.get_ref(2)?.as_str().unwrap_or("");
+                let content = r.get_ref(3)?.as_str().unwrap_or("");
+
+                let mut text = String::with_capacity(title.len() + heading.len() + content.len() + 2);
+                if !title.is_empty() {
+                    text.push_str(title);
+                    text.push('\n');
+                }
+                if !heading.is_empty() {
+                    text.push_str(heading);
+                    text.push('\n');
+                }
+                text.push_str(content);
+                let text = truncate_chars(&text, MAX_EMBED_TEXT_CHARS);
+
+                if let Some((sid, content_hash)) = hash_by_id.remove(&id) {
+                    items.push(PendingItem {
+                        target_kind: "chunk",
+                        target_id: id,
+                        source_id: sid,
+                        text,
+                        content_hash,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Active facts: stream hashes from borrowed SQLite slices, allocate text ONLY when dirty.
+    {
+        let mut sql = String::from(
+            "SELECT f.id, f.source_id, f.subject, f.predicate, f.object, f.rationale, e.content_hash
+             FROM facts f
+             LEFT JOIN embeddings e
+               ON e.target_kind = 'fact' AND e.target_id = f.id AND e.model = ?1
+             WHERE f.status = 'active'",
+        );
+        if source_filter_id.is_some() {
+            sql.push_str(" AND f.source_id = ?2");
+        }
+        sql.push_str(" ORDER BY f.id ASC");
+
+        let mut stmt = conn.prepare(&sql)?;
+        let mut handle_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
+            let id: i64 = r.get(0)?;
+            let sid: i64 = r.get(1)?;
+            let subj = r.get_ref(2)?.as_str().unwrap_or("");
+            let pred = r.get_ref(3)?.as_str().unwrap_or("");
+            let obj = r.get_ref(4)?.as_str().unwrap_or("");
+            let rat = r.get_ref(5)?.as_str().unwrap_or("");
+            let existing = r.get_ref(6)?.as_str_or_null()?;
+
+            let content_hash = hash_parts("fact_v1", &[subj, pred, obj, rat]);
+            if !force && existing.is_some_and(|h| h == content_hash) {
+                skipped += 1;
+                return Ok(());
+            }
+
+            let raw_text = if rat.is_empty() {
+                format!("{subj} {pred} {obj}")
+            } else {
+                format!("{subj} {pred} {obj}. {rat}")
+            };
+            items.push(PendingItem {
+                target_kind: "fact",
+                target_id: id,
+                source_id: sid,
+                text: truncate_chars(&raw_text, MAX_EMBED_TEXT_CHARS),
+                content_hash,
+            });
+            Ok(())
+        };
+
+        if let Some(sid) = source_filter_id {
+            let mut rows = stmt.query(params![model, sid])?;
+            while let Some(r) = rows.next()? {
+                handle_row(r)?;
+            }
+        } else {
+            let mut rows = stmt.query(params![model])?;
+            while let Some(r) = rows.next()? {
+                handle_row(r)?;
+            }
+        }
+    }
+
+    // 3. Symbols: stream hashes from borrowed SQLite slices, allocate text ONLY when dirty.
+    {
+        let mut sql = String::from(
+            "SELECT sy.id, sy.source_id, sy.kind, sy.qualified_name, sy.signature, sy.doc_comment, e.content_hash
+             FROM symbols sy
+             LEFT JOIN embeddings e
+               ON e.target_kind = 'symbol' AND e.target_id = sy.id AND e.model = ?1",
+        );
+        if source_filter_id.is_some() {
+            sql.push_str(" WHERE sy.source_id = ?2");
+        }
+        sql.push_str(" ORDER BY sy.id ASC");
+
+        let mut stmt = conn.prepare(&sql)?;
+        let mut handle_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
+            let id: i64 = r.get(0)?;
+            let sid: i64 = r.get(1)?;
+            let kind = r.get_ref(2)?.as_str().unwrap_or("");
+            let qname = r.get_ref(3)?.as_str().unwrap_or("");
+            let sig = r.get_ref(4)?.as_str().unwrap_or("");
+            let doc = r.get_ref(5)?.as_str().unwrap_or("");
+            let existing = r.get_ref(6)?.as_str_or_null()?;
+
+            let content_hash = hash_parts("symbol_v1", &[kind, qname, sig, doc]);
+            if !force && existing.is_some_and(|h| h == content_hash) {
+                skipped += 1;
+                return Ok(());
+            }
+
+            let mut raw_text = format!("{kind} {qname}");
+            if !sig.is_empty() {
+                raw_text.push('\n');
+                raw_text.push_str(sig);
+            }
+            if !doc.is_empty() {
+                raw_text.push('\n');
+                raw_text.push_str(doc);
+            }
+            items.push(PendingItem {
+                target_kind: "symbol",
+                target_id: id,
+                source_id: sid,
+                text: truncate_chars(&raw_text, MAX_EMBED_TEXT_CHARS),
+                content_hash,
+            });
+            Ok(())
+        };
+
+        if let Some(sid) = source_filter_id {
+            let mut rows = stmt.query(params![model, sid])?;
+            while let Some(r) = rows.next()? {
+                handle_row(r)?;
+            }
+        } else {
+            let mut rows = stmt.query(params![model])?;
+            while let Some(r) = rows.next()? {
+                handle_row(r)?;
+            }
+        }
+    }
+
+    Ok((items, skipped))
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -612,7 +700,7 @@ mod tests {
             std::env::set_var(env_var, "test-secret-token-42");
         }
 
-        // Expect 2 HTTP requests: first run (batch_size=2 for 2 items => 1 req), then force=true with i8 (1 req).
+        // Expect 2 HTTP requests: first run (batch_size=4 for 2 items => 1 req), then force=true with i8 (1 req).
         let (endpoint, captured_auths, server) =
             spawn_mock_embed_server("Bearer test-secret-token-42".into(), 2);
 
@@ -683,6 +771,46 @@ mod tests {
         unsafe {
             std::env::remove_var(env_var);
         }
+    }
+
+    #[test]
+    fn bounded_top_k_heap_returns_exact_top_hits_with_deterministic_ties() {
+        let tmp = TempDir::new().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let db = Db::open(tmp.path().join("brain.db"), &vault_dir).unwrap();
+
+        let vault_src_id = Db::resolve_source_id(&db.connect().unwrap(), "vault")
+            .unwrap()
+            .unwrap();
+
+        // Insert 30 embeddings with known cosine similarities against query `[1.0, 0.0]`.
+        db.with_write_tx(|tx| {
+            for i in 1i64..=30 {
+                // Angles decrease as i increases, except ids 25 and 26 share identical best vector `[1.0, 0.0]`.
+                let vec = if i == 25 || i == 26 {
+                    vec![1.0_f32, 0.0_f32]
+                } else {
+                    let angle = (31 - i) as f32 * 0.04;
+                    vec![angle.cos(), angle.sin()]
+                };
+                tx.execute(
+                    "INSERT INTO embeddings(target_kind, target_id, source_id, model, dims, quant, vector, scale, content_hash, created_at)
+                     VALUES ('chunk', ?1, ?2, 'heap-m', 2, 'f32', ?3, 1.0, 'h', 1)",
+                    params![i, vault_src_id, encode_f32_le(&vec)],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let hits = vector_search(&db, "heap-m", &[1.0, 0.0], None, None, 4).unwrap();
+        assert_eq!(hits.len(), 4);
+        // Tied perfect hits (25, 26) come first ordered by target_id ASC, then 30, then 29.
+        let ids: Vec<i64> = hits.iter().map(|h| h.target_id).collect();
+        assert_eq!(ids, vec![25, 26, 30, 29]);
+        assert!(hits[0].score >= hits[1].score);
+        assert!(hits[1].score > hits[2].score);
+        assert!(hits[2].score > hits[3].score);
     }
 
     #[test]

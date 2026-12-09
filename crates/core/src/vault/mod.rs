@@ -4,23 +4,35 @@ pub mod links;
 
 use crate::db::{Db, VAULT_SOURCE_NAME};
 use crate::error::{BrainError, Result};
-use crate::text::{estimate_tokens, normalize_slug, now_unix, split_identifiers};
+use crate::text::{
+    atomic_write_file, escape_like, estimate_tokens, join_rel_path, normalize_slug, now_unix,
+    split_identifiers, strip_verbatim_prefix, validate_source_segment,
+};
 use crate::types::*;
 use crate::vault::chunker::{MarkdownChunk, chunk_markdown};
 use crate::vault::frontmatter::{Frontmatter, parse_frontmatter, render_markdown};
 use crate::vault::links::{ExtractedLink, extract_links};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, UNIX_EPOCH};
 
 const GLOBAL_DIR: &str = "global";
 const FACTS_JSONL_NAME: &str = "facts.jsonl";
 
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+fn is_reserved_repo_slug(slug: &str) -> bool {
+    slug == "repo" || slug.starts_with("repo/")
+}
+
+fn strip_md_suffix_ci(path: &str) -> Option<&str> {
+    if path.len() > 3 && path[path.len() - 3..].eq_ignore_ascii_case(".md") {
+        Some(&path[..path.len() - 3])
+    } else {
+        None
+    }
+}
 
 /// Normalize and validate an optional source name for vault storage.
 /// Returns `(db_source_name, vault_subdir_name)`.
@@ -31,33 +43,13 @@ fn resolve_source_folder(source: Option<&str>) -> Result<(String, String)> {
     if raw.eq_ignore_ascii_case(VAULT_SOURCE_NAME) || raw.eq_ignore_ascii_case(GLOBAL_DIR) {
         return Ok((VAULT_SOURCE_NAME.to_string(), GLOBAL_DIR.to_string()));
     }
-    validate_source_segment(raw)?;
-    Ok((raw.to_string(), raw.to_string()))
-}
-
-fn validate_source_segment(seg: &str) -> Result<()> {
-    if seg.is_empty()
-        || seg.len() > 80
-        || seg == "."
-        || seg == ".."
-        || seg.starts_with('.')
-        || seg.contains("..")
-        || seg.contains('/')
-        || seg.contains('\\')
-        || seg.contains('\0')
-        || !seg
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        return Err(BrainError::InvalidArgument(format!(
-            "invalid source name `{seg}`"
-        )));
-    }
-    Ok(())
+    let validated = validate_source_segment(raw)?;
+    Ok((validated.clone(), validated))
 }
 
 /// Resolve and verify that `vault_dir.join(rel_path)` stays strictly inside canonical `vault_dir`.
-/// Creates parent directories if `create_parents` is true.
+/// Walks relative segments component-by-component and checks canonical containment BEFORE creating
+/// any subdirectory so directories are never created through an escaping symlink.
 fn safe_vault_path(vault_dir: &Path, rel_path: &str, create_parents: bool) -> Result<PathBuf> {
     fs::create_dir_all(vault_dir)?;
     let canon_vault = fs::canonicalize(vault_dir)?;
@@ -69,9 +61,11 @@ fn safe_vault_path(vault_dir: &Path, rel_path: &str, create_parents: bool) -> Re
             "vault path must be relative".into(),
         ));
     }
+
+    let mut segments = Vec::new();
     for comp in rel.components() {
         match comp {
-            Component::Normal(_) => {}
+            Component::Normal(seg) => segments.push(seg),
             _ => {
                 return Err(BrainError::InvalidPath(
                     rel.to_path_buf(),
@@ -80,83 +74,79 @@ fn safe_vault_path(vault_dir: &Path, rel_path: &str, create_parents: bool) -> Re
             }
         }
     }
-
-    let target = vault_dir.join(rel);
-    let Some(parent) = target.parent() else {
+    if segments.is_empty() {
         return Err(BrainError::InvalidPath(
-            target,
-            "missing parent directory".into(),
+            rel.to_path_buf(),
+            "vault path cannot be empty".into(),
         ));
-    };
-
-    if create_parents {
-        fs::create_dir_all(parent)?;
     }
 
-    if parent.exists() {
-        let canon_parent = fs::canonicalize(parent)?;
-        if !canon_parent.starts_with(&canon_vault) {
+    let (file_name, parent_segments) = segments.split_last().unwrap();
+    let mut cur = canon_vault.clone();
+    let mut missing_parent = false;
+
+    for seg in parent_segments {
+        let next = cur.join(seg);
+        if missing_parent {
+            cur = next;
+            continue;
+        }
+        match fs::symlink_metadata(&next) {
+            Ok(_) => {
+                let canon_next = fs::canonicalize(&next).map_err(|_| {
+                    BrainError::InvalidPath(next.clone(), "broken or escaping symlink".into())
+                })?;
+                if !canon_next.starts_with(&canon_vault) {
+                    return Err(BrainError::InvalidPath(
+                        next,
+                        "canonical parent path escapes vault directory".into(),
+                    ));
+                }
+                if !canon_next.is_dir() {
+                    return Err(BrainError::InvalidPath(
+                        next,
+                        "parent path component is not a directory".into(),
+                    ));
+                }
+                cur = canon_next;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if create_parents {
+                    fs::create_dir(&next)?;
+                    let canon_next = fs::canonicalize(&next)?;
+                    if !canon_next.starts_with(&canon_vault) {
+                        return Err(BrainError::InvalidPath(
+                            next,
+                            "created parent path escapes vault directory".into(),
+                        ));
+                    }
+                    cur = canon_next;
+                } else {
+                    missing_parent = true;
+                    cur = next;
+                }
+            }
+            Err(e) => return Err(BrainError::Io(e)),
+        }
+    }
+
+    let target = cur.join(file_name);
+    if !missing_parent
+        && let Ok(meta) = fs::symlink_metadata(&target)
+        && meta.file_type().is_symlink()
+    {
+        let canon_target = fs::canonicalize(&target).map_err(|_| {
+            BrainError::InvalidPath(target.clone(), "broken or escaping symlink".into())
+        })?;
+        if !canon_target.starts_with(&canon_vault) {
             return Err(BrainError::InvalidPath(
                 target,
-                "canonical parent path escapes vault directory".into(),
+                "symlink target escapes vault directory".into(),
             ));
         }
-        // If target already exists (e.g. symlink), ensure its canonical path also stays in vault.
-        if (target.exists() || target.symlink_metadata().is_ok())
-            && target
-                .symlink_metadata()
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-        {
-            let canon_target = fs::canonicalize(&target).map_err(|_| {
-                BrainError::InvalidPath(target.clone(), "broken or escaping symlink".into())
-            })?;
-            if !canon_target.starts_with(&canon_vault) {
-                return Err(BrainError::InvalidPath(
-                    target,
-                    "symlink target escapes vault directory".into(),
-                ));
-            }
-        }
-        let file_name = target.file_name().ok_or_else(|| {
-            BrainError::InvalidPath(target.clone(), "missing file name".into())
-        })?;
-        Ok(canon_parent.join(file_name))
-    } else {
-        Ok(target)
-    }
-}
-
-/// Write `bytes` atomically (`tmp` + `sync_all` + `rename`) into `target`.
-fn atomic_write(target: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = target.parent().ok_or_else(|| {
-        BrainError::InvalidPath(target.to_path_buf(), "missing parent directory".into())
-    })?;
-    let fname = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("page.md");
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
-
-    let write_res = (|| -> Result<()> {
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
     }
 
-    if let Err(err) = fs::rename(&tmp_path, target) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(BrainError::Io(err));
-    }
-
-    Ok(())
+    Ok(target)
 }
 
 fn file_mtime_ns_and_size(path: &Path) -> Result<(i64, i64)> {
@@ -185,9 +175,7 @@ fn derive_summary(explicit: Option<&str>, body: &str) -> String {
         if in_fence || line.is_empty() || line.starts_with('#') || line == "---" {
             continue;
         }
-        let cleaned = line
-            .trim_start_matches(['-', '*', '>', ' '])
-            .trim();
+        let cleaned = line.trim_start_matches(['-', '*', '>', ' ']).trim();
         if !cleaned.is_empty() {
             if cleaned.chars().count() <= 200 {
                 return cleaned.to_string();
@@ -221,7 +209,7 @@ fn ensure_vault_source_id(tx: &Transaction<'_>, vault_dir: &Path) -> Result<i64>
         tx,
         VAULT_SOURCE_NAME,
         SourceKind::Vault,
-        &vault_dir.to_string_lossy(),
+        &strip_verbatim_prefix(vault_dir).to_string_lossy(),
     )
 }
 
@@ -230,13 +218,10 @@ fn ensure_logical_source_id(
     vault_dir: &Path,
     source_name: &str,
 ) -> Result<i64> {
-    if let Some(id) = Db::resolve_source_id(tx, source_name)? {
-        return Ok(id);
-    }
     let root = if source_name == VAULT_SOURCE_NAME {
-        vault_dir.to_path_buf()
+        strip_verbatim_prefix(vault_dir)
     } else {
-        vault_dir.join(source_name)
+        strip_verbatim_prefix(&vault_dir.join(source_name))
     };
     Db::ensure_named_source(tx, source_name, SourceKind::Vault, &root.to_string_lossy())
 }
@@ -258,6 +243,12 @@ struct PageIndexInput {
     updated_at: i64,
 }
 
+struct ExistingPageOwnership {
+    file_id: Option<i64>,
+    file_source_id: Option<i64>,
+    rel_path: Option<String>,
+}
+
 fn upsert_page_in_tx(
     tx: &Transaction<'_>,
     vault_dir: &Path,
@@ -266,17 +257,34 @@ fn upsert_page_in_tx(
     let vault_source_id = ensure_vault_source_id(tx, vault_dir)?;
     let logical_source_id = ensure_logical_source_id(tx, vault_dir, &input.source_name)?;
 
-    // Check if an existing page with this slug lives at a different file path.
-    let existing_file: Option<(Option<i64>, Option<String>)> = tx
+    // Check existing page ownership: refuse overwriting non-vault pages (e.g. indexed repo docs).
+    let existing_file: Option<ExistingPageOwnership> = tx
         .query_row(
-            "SELECT p.file_id, f.rel_path
+            "SELECT p.file_id, f.source_id, f.rel_path
              FROM pages p
              LEFT JOIN files f ON f.id = p.file_id
              WHERE p.slug = ?1",
             params![input.slug],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| {
+                Ok(ExistingPageOwnership {
+                    file_id: row.get(0)?,
+                    file_source_id: row.get(1)?,
+                    rel_path: row.get(2)?,
+                })
+            },
         )
         .optional()?;
+
+    if let Some(ref existing) = existing_file
+        && existing
+            .file_source_id
+            .is_some_and(|src_id| src_id != vault_source_id)
+    {
+        return Err(BrainError::InvalidArgument(format!(
+            "cannot overwrite non-vault page `{}`",
+            input.slug
+        )));
+    }
 
     // Upsert `files` under `vault_source_id` so repo indexers never prune vault files.
     tx.execute(
@@ -441,9 +449,13 @@ fn upsert_page_in_tx(
         params![page_id, input.slug],
     )?;
 
-    // If the page moved from a previous file path, remove the obsolete `files` row now.
+    // If the page moved from a previous vault file path, remove the obsolete `files` row now.
     let mut old_rel_path_to_remove = None;
-    if let Some((Some(old_file_id), old_rel)) = existing_file
+    if let Some(ExistingPageOwnership {
+        file_id: Some(old_file_id),
+        rel_path: old_rel,
+        ..
+    }) = existing_file
         && old_file_id != file_id
     {
         tx.execute("DELETE FROM files WHERE id = ?1", params![old_file_id])?;
@@ -476,14 +488,18 @@ fn resolve_symbol_id(
     symbol_ref: &str,
     preferred_source_id: i64,
 ) -> Result<Option<i64>> {
-    // Priority: exact qualified_name in preferred source -> any source -> exact name -> suffix `::name`.
+    // Normalize dotted references (`AuthService.verify` -> `AuthService::verify`).
+    let normalized = symbol_ref.replace('.', "::");
+    let short_name = normalized.rsplit("::").next().unwrap_or(&normalized);
+
+    // 1. Exact `qualified_name` match (either original or normalized `.` -> `::`).
     if let Some(id) = conn
         .query_row(
             "SELECT id FROM symbols
-             WHERE qualified_name = ?1
-             ORDER BY CASE WHEN source_id = ?2 THEN 0 ELSE 1 END, is_exported DESC, id ASC
+             WHERE qualified_name = ?1 OR qualified_name = ?2
+             ORDER BY CASE WHEN source_id = ?3 THEN 0 ELSE 1 END, is_exported DESC, id ASC
              LIMIT 1",
-            params![symbol_ref, preferred_source_id],
+            params![symbol_ref, normalized, preferred_source_id],
             |r| r.get(0),
         )
         .optional()?
@@ -491,13 +507,32 @@ fn resolve_symbol_id(
         return Ok(Some(id));
     }
 
+    // 2. Suffix `::Container::method` match when the reference is qualified/dotted.
+    if normalized.contains("::") {
+        let suffix_pattern = format!("%::{}", escape_like(&normalized));
+        if let Some(id) = conn
+            .query_row(
+                "SELECT id FROM symbols
+                 WHERE qualified_name LIKE ?1 ESCAPE '\\'
+                 ORDER BY CASE WHEN source_id = ?2 THEN 0 ELSE 1 END, is_exported DESC, id ASC
+                 LIMIT 1",
+                params![suffix_pattern, preferred_source_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        {
+            return Ok(Some(id));
+        }
+    }
+
+    // 3. Exact `name` match.
     if let Some(id) = conn
         .query_row(
             "SELECT id FROM symbols
-             WHERE name = ?1
-             ORDER BY CASE WHEN source_id = ?2 THEN 0 ELSE 1 END, is_exported DESC, id ASC
+             WHERE name = ?1 OR name = ?2
+             ORDER BY CASE WHEN source_id = ?3 THEN 0 ELSE 1 END, is_exported DESC, id ASC
              LIMIT 1",
-            params![symbol_ref, preferred_source_id],
+            params![symbol_ref, short_name, preferred_source_id],
             |r| r.get(0),
         )
         .optional()?
@@ -505,11 +540,12 @@ fn resolve_symbol_id(
         return Ok(Some(id));
     }
 
-    let suffix_pattern = format!("%::{symbol_ref}");
+    // 4. Escaped suffix match (`%::symbol`).
+    let suffix_pattern = format!("%::{}", escape_like(&normalized));
     let id = conn
         .query_row(
             "SELECT id FROM symbols
-             WHERE qualified_name LIKE ?1
+             WHERE qualified_name LIKE ?1 ESCAPE '\\'
              ORDER BY CASE WHEN source_id = ?2 THEN 0 ELSE 1 END, is_exported DESC, id ASC
              LIMIT 1",
             params![suffix_pattern, preferred_source_id],
@@ -519,13 +555,47 @@ fn resolve_symbol_id(
     Ok(id)
 }
 
+fn check_non_vault_page_conflict(db: &Db, slug: &str) -> Result<()> {
+    let conn = db.connect()?;
+    let Some(vault_source_id) = Db::resolve_source_id(&conn, VAULT_SOURCE_NAME)? else {
+        return Ok(());
+    };
+    let existing_file_src: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT f.source_id
+             FROM pages p
+             LEFT JOIN files f ON f.id = p.file_id
+             WHERE p.slug = ?1",
+            params![slug],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(Some(src_id)) = existing_file_src
+        && src_id != vault_source_id
+    {
+        return Err(BrainError::InvalidArgument(format!(
+            "cannot overwrite non-vault page `{slug}`"
+        )));
+    }
+    Ok(())
+}
+
 /// Create or update a vault Markdown page atomically on disk and in SQLite.
 pub fn put_page(db: &Db, vault_dir: &Path, params: PutPageParams) -> Result<PageSummary> {
     let slug = normalize_slug(&params.slug)?;
+    if is_reserved_repo_slug(&slug) {
+        return Err(BrainError::InvalidSlug(
+            params.slug,
+            "slug prefix `repo/` is reserved for indexed repository docs".into(),
+        ));
+    }
     let title = params.title.trim().to_string();
     if title.is_empty() {
         return Err(BrainError::InvalidArgument("title cannot be empty".into()));
     }
+
+    // Reject overwriting a non-vault page before touching the filesystem.
+    check_non_vault_page_conflict(db, &slug)?;
 
     let (source_name, folder_name) = resolve_source_folder(params.source.as_deref())?;
     let rel_path = format!("{folder_name}/{slug}.md");
@@ -556,7 +626,7 @@ pub fn put_page(db: &Db, vault_dir: &Path, params: PutPageParams) -> Result<Page
     };
 
     let full_markdown = render_markdown(&fm, clean_body);
-    atomic_write(&target_path, full_markdown.as_bytes())?;
+    atomic_write_file(&target_path, full_markdown.as_bytes())?;
 
     let (mtime_ns, size_bytes) = file_mtime_ns_and_size(&target_path)?;
     let file_hash = blake3::hash(full_markdown.as_bytes()).to_hex().to_string();
@@ -699,7 +769,7 @@ fn read_page_body(
         let candidate = if file_source_kind == "vault" {
             safe_vault_path(vault_dir, rel_path, false).ok()
         } else if !file_source_root.is_empty() {
-            Some(Path::new(file_source_root).join(rel_path))
+            Some(join_rel_path(Path::new(file_source_root), rel_path))
         } else {
             None
         };
@@ -846,8 +916,8 @@ pub fn list_pages(db: &Db, params: ListPagesParams) -> Result<Vec<PageSummary>> 
     Ok(out)
 }
 
-/// Find incoming links matching either a vault page slug OR a code symbol name/qualified name,
-/// along with linked active facts.
+/// Find incoming links matching either a vault page slug OR a code symbol name/qualified name
+/// (including dotted `Container.method` <-> `Container::method` forms), along with linked active facts.
 pub fn backlinks(db: &Db, target: &str) -> Result<BacklinksResponse> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
@@ -861,6 +931,8 @@ pub fn backlinks(db: &Db, target: &str) -> Result<BacklinksResponse> {
 
     let conn = db.connect()?;
     let norm_slug = normalize_slug(trimmed).ok();
+    let colon_target = trimmed.replace('.', "::");
+    let dot_target = colon_target.replace("::", ".");
 
     let target_page_id: Option<i64> = match norm_slug.as_deref() {
         Some(slug) => conn
@@ -873,14 +945,17 @@ pub fn backlinks(db: &Db, target: &str) -> Result<BacklinksResponse> {
         None => None,
     };
 
-    // Match code symbols by exact name, qualified_name, or `::name` suffix.
-    let suffix_pattern = format!("%::{trimmed}");
+    // Match code symbols by exact name, qualified_name, normalized `.`->`::`, or escaped `::suffix`.
+    let suffix_pattern = format!("%::{}", escape_like(&colon_target));
     let mut sym_stmt = conn.prepare(
         "SELECT id, name, qualified_name
          FROM symbols
-         WHERE name = ?1 OR qualified_name = ?1 OR qualified_name LIKE ?2",
+         WHERE name = ?1
+            OR qualified_name = ?1
+            OR qualified_name = ?2
+            OR qualified_name LIKE ?3 ESCAPE '\\'",
     )?;
-    let sym_rows = sym_stmt.query_map(params![trimmed, suffix_pattern], |r| {
+    let sym_rows = sym_stmt.query_map(params![trimmed, colon_target, suffix_pattern], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
@@ -888,30 +963,104 @@ pub fn backlinks(db: &Db, target: &str) -> Result<BacklinksResponse> {
         ))
     })?;
 
-    let mut matched_symbol_ids: HashSet<i64> = HashSet::new();
-    let mut matched_symbol_names: HashSet<String> = HashSet::new();
-    matched_symbol_names.insert(trimmed.to_string());
-    if let Some(short) = trimmed.rsplit("::").next()
-        && !short.is_empty()
-    {
-        matched_symbol_names.insert(short.to_string());
-    }
-    for sr in sym_rows {
-        let (id, name, qname) = sr?;
-        matched_symbol_ids.insert(id);
-        matched_symbol_names.insert(name);
-        matched_symbol_names.insert(qname);
+    let mut matched_symbol_ids: Vec<i64> = Vec::new();
+    let mut seen_sym_ids: HashSet<i64> = HashSet::new();
+    let mut symbol_names: Vec<String> = Vec::new();
+    let mut seen_sym_names: HashSet<String> = HashSet::new();
+
+    let mut push_sym_name = |name: String| {
+        if !name.is_empty() && seen_sym_names.insert(name.clone()) {
+            symbol_names.push(name);
+        }
+    };
+    push_sym_name(trimmed.to_string());
+    push_sym_name(colon_target.clone());
+    push_sym_name(dot_target.clone());
+    if let Some(short) = colon_target.rsplit("::").next() {
+        push_sym_name(short.to_string());
     }
 
-    // Collect candidate links from `links` table.
-    let mut stmt = conn.prepare(
+    for sr in sym_rows {
+        let (id, name, qname) = sr?;
+        if seen_sym_ids.insert(id) {
+            matched_symbol_ids.push(id);
+        }
+        push_sym_name(name);
+        // Add both `::` and `.` variants of `qualified_name` and its trailing `Container::method` suffix.
+        let parts: Vec<&str> = qname.split("::").collect();
+        if parts.len() >= 2 {
+            let tail_colon = format!("{}::{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+            let tail_dot = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+            push_sym_name(tail_colon);
+            push_sym_name(tail_dot);
+        }
+        push_sym_name(qname);
+    }
+
+    // Build targeted SQL WHERE clause so SQLite uses indexes on `links` instead of a full scan.
+    let mut conditions: Vec<String> = Vec::new();
+    let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
+
+    if let Some(pid) = target_page_id {
+        conditions.push("l.dst_page_id = ?".to_string());
+        sql_params.push(rusqlite::types::Value::Integer(pid));
+    }
+
+    let mut slug_candidates: Vec<&str> = Vec::new();
+    if let Some(ref ns) = norm_slug {
+        slug_candidates.push(ns.as_str());
+    }
+    if !slug_candidates.contains(&trimmed) {
+        slug_candidates.push(trimmed);
+    }
+    if !slug_candidates.is_empty() {
+        let ph = vec!["?"; slug_candidates.len()].join(", ");
+        conditions.push(format!("l.dst_slug IN ({ph})"));
+        for s in slug_candidates {
+            sql_params.push(rusqlite::types::Value::Text(s.to_string()));
+        }
+    }
+
+    if !matched_symbol_ids.is_empty() {
+        let ph = vec!["?"; matched_symbol_ids.len()].join(", ");
+        conditions.push(format!("l.dst_symbol_id IN ({ph})"));
+        for sid in &matched_symbol_ids {
+            sql_params.push(rusqlite::types::Value::Integer(*sid));
+        }
+    }
+
+    if !symbol_names.is_empty() {
+        let ph = vec!["?"; symbol_names.len()].join(", ");
+        conditions.push(format!("l.dst_symbol IN ({ph})"));
+        for sname in &symbol_names {
+            sql_params.push(rusqlite::types::Value::Text(sname.clone()));
+        }
+    }
+
+    // Escaped suffix matches for both `::` and `.` notation in `dst_symbol`.
+    conditions.push("l.dst_symbol LIKE ? ESCAPE '\\'".to_string());
+    sql_params.push(rusqlite::types::Value::Text(format!(
+        "%::{}",
+        escape_like(&colon_target)
+    )));
+    conditions.push("l.dst_symbol LIKE ? ESCAPE '\\'".to_string());
+    sql_params.push(rusqlite::types::Value::Text(format!(
+        "%.{}",
+        escape_like(&dot_target)
+    )));
+
+    let sql = format!(
         "SELECT l.src_page_id, src.slug, src.title, l.dst_slug, l.dst_page_id,
-                l.dst_symbol, l.dst_symbol_id, l.kind, l.context
+                l.dst_symbol, l.kind, l.context
          FROM links l
          JOIN pages src ON src.id = l.src_page_id
+         WHERE ({})
          ORDER BY src.updated_at DESC, l.id ASC",
-    )?;
-    let rows = stmt.query_map([], |r| {
+        conditions.join(" OR ")
+    );
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(sql_params), |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
@@ -919,9 +1068,8 @@ pub fn backlinks(db: &Db, target: &str) -> Result<BacklinksResponse> {
             r.get::<_, Option<String>>(3)?,
             r.get::<_, Option<i64>>(4)?,
             r.get::<_, Option<String>>(5)?,
-            r.get::<_, Option<i64>>(6)?,
+            r.get::<_, String>(6)?,
             r.get::<_, String>(7)?,
-            r.get::<_, String>(8)?,
         ))
     })?;
 
@@ -933,61 +1081,42 @@ pub fn backlinks(db: &Db, target: &str) -> Result<BacklinksResponse> {
     }
 
     for r in rows {
-        let (
-            src_page_id,
-            src_slug,
-            src_title,
-            dst_slug,
-            dst_page_id,
-            dst_symbol,
-            dst_symbol_id,
-            kind,
-            context,
-        ) = r?;
+        let (src_page_id, src_slug, src_title, dst_slug, dst_page_id, dst_symbol, kind, context) =
+            r?;
 
-        let matches_page = target_page_id.is_some_and(|pid| dst_page_id == Some(pid))
-            || norm_slug
-                .as_deref()
-                .is_some_and(|ns| dst_slug.as_deref() == Some(ns))
-            || dst_slug.as_deref() == Some(trimmed);
+        // Exclude self-links to the same page.
+        let is_self_page_link = target_page_id.is_some_and(|pid| {
+            pid == src_page_id
+                && (dst_page_id == Some(pid)
+                    || norm_slug
+                        .as_deref()
+                        .is_some_and(|ns| dst_slug.as_deref() == Some(ns)))
+        });
+        if is_self_page_link {
+            continue;
+        }
 
-        let matches_symbol = dst_symbol_id.is_some_and(|sid| matched_symbol_ids.contains(&sid))
-            || dst_symbol.as_deref().is_some_and(|ds| {
-                ds == trimmed
-                    || ds.ends_with(&format!("::{trimmed}"))
-                    || matched_symbol_names.contains(ds)
+        let dedup_key = (
+            src_slug.clone(),
+            dst_slug.clone(),
+            dst_symbol.clone(),
+            kind.clone(),
+        );
+        if seen_links.insert(dedup_key) {
+            related_page_ids.push(src_page_id);
+            backlinks_out.push(LinkRecord {
+                src_slug,
+                src_title,
+                dst_slug,
+                dst_symbol,
+                kind,
+                context,
             });
-
-        if matches_page || matches_symbol {
-            if target_page_id.is_some_and(|pid| pid == src_page_id) && matches_page {
-                continue;
-            }
-            let dedup_key = (
-                src_slug.clone(),
-                dst_slug.clone(),
-                dst_symbol.clone(),
-                kind.clone(),
-            );
-            if seen_links.insert(dedup_key) {
-                related_page_ids.push(src_page_id);
-                backlinks_out.push(LinkRecord {
-                    src_slug,
-                    src_title,
-                    dst_slug,
-                    dst_symbol,
-                    kind,
-                    context,
-                });
-            }
         }
     }
 
-    let linked_facts = load_linked_facts_for_target(
-        &conn,
-        &related_page_ids,
-        trimmed,
-        norm_slug.as_deref(),
-    )?;
+    let linked_facts =
+        load_linked_facts_for_target(&conn, &related_page_ids, trimmed, norm_slug.as_deref())?;
 
     Ok(BacklinksResponse {
         target: trimmed.to_string(),
@@ -1035,7 +1164,7 @@ fn load_linked_facts_for_target(
 
     let target_lower = target.to_ascii_lowercase();
     let slug_lower = norm_slug.map(|s| s.to_ascii_lowercase());
-    let like_pattern = format!("%{target_lower}%");
+    let like_pattern = format!("%{}%", escape_like(&target_lower));
 
     let mut stmt = conn.prepare(
         "SELECT f.id, s.name, p.slug, f.subject, f.predicate, f.object, f.rationale,
@@ -1047,7 +1176,7 @@ fn load_linked_facts_for_target(
            AND (
                lower(f.subject) = ?1
                OR (?2 IS NOT NULL AND lower(f.subject) = ?2)
-               OR (length(?1) >= 3 AND (lower(f.subject) LIKE ?3 OR lower(f.object) LIKE ?3))
+               OR (length(?1) >= 3 AND (lower(f.subject) LIKE ?3 ESCAPE '\\' OR lower(f.object) LIKE ?3 ESCAPE '\\'))
            )
          ORDER BY f.confidence DESC, f.updated_at DESC
          LIMIT 50",
@@ -1152,7 +1281,7 @@ pub fn delete_page(db: &Db, vault_dir: &Path, slug: &str) -> Result<bool> {
     {
         match fs::remove_file(&path) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(BrainError::Io(e)),
         }
     }
@@ -1167,27 +1296,39 @@ struct DiscoveredVaultFile {
     size_bytes: i64,
 }
 
-/// Walk `vault/**/*.md` (skipping `facts.jsonl` and hidden/temp files), incrementally indexing
-/// modified pages and pruning deleted vault files.
+/// Walk `vault/**/*.md` (skipping `facts.jsonl`, symlinked dirs, and hidden/temp files),
+/// incrementally indexing modified pages, guarding duplicate slugs, and pruning deleted files.
 pub fn index_vault(db: &Db, vault_dir: &Path, full: bool) -> Result<IndexReport> {
     let started = Instant::now();
     fs::create_dir_all(vault_dir)?;
     let canon_vault = fs::canonicalize(vault_dir)?;
 
     let mut discovered = Vec::new();
-    collect_vault_markdown(&canon_vault, &canon_vault, &mut discovered)?;
+    let mut visited_dirs = HashSet::new();
+    visited_dirs.insert(canon_vault.clone());
+    collect_vault_markdown(&canon_vault, &canon_vault, &mut visited_dirs, &mut discovered)?;
     discovered.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
     let mut report = IndexReport {
         source: VAULT_SOURCE_NAME.to_string(),
-        root_path: canon_vault.to_string_lossy().to_string(),
+        root_path: strip_verbatim_prefix(&canon_vault)
+            .to_string_lossy()
+            .to_string(),
         ..Default::default()
     };
 
-    // Load existing vault file fingerprints from DB.
-    let existing_files: HashMap<String, (i64, i64, i64, String)> = {
+    struct ExistingVaultFile {
+        id: i64,
+        mtime_ns: i64,
+        size_bytes: i64,
+        blake3: String,
+    }
+
+    // Load existing vault file fingerprints & non-vault page slugs from DB.
+    let (existing_files, non_vault_slugs) = {
         let conn = db.connect()?;
-        let mut map = HashMap::new();
+        let mut file_map: HashMap<String, ExistingVaultFile> = HashMap::new();
+        let mut non_vault: HashSet<String> = HashSet::new();
         if let Some(vault_src_id) = Db::resolve_source_id(&conn, VAULT_SOURCE_NAME)? {
             let mut stmt = conn.prepare(
                 "SELECT id, rel_path, mtime_ns, size_bytes, blake3
@@ -1196,34 +1337,74 @@ pub fn index_vault(db: &Db, vault_dir: &Path, full: bool) -> Result<IndexReport>
             )?;
             let rows = stmt.query_map(params![vault_src_id], |r| {
                 Ok((
-                    r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, String>(4)?,
+                    ExistingVaultFile {
+                        id: r.get(0)?,
+                        mtime_ns: r.get(2)?,
+                        size_bytes: r.get(3)?,
+                        blake3: r.get(4)?,
+                    },
                 ))
             })?;
             for r in rows {
-                let (id, rel, mtime, size, hash) = r?;
-                map.insert(rel, (id, mtime, size, hash));
+                let (rel, entry) = r?;
+                file_map.insert(rel, entry);
+            }
+
+            let mut nv_stmt = conn.prepare(
+                "SELECT p.slug
+                 FROM pages p
+                 JOIN files f ON f.id = p.file_id
+                 WHERE f.source_id != ?1",
+            )?;
+            let nv_rows = nv_stmt.query_map(params![vault_src_id], |r| r.get::<_, String>(0))?;
+            for r in nv_rows {
+                non_vault.insert(r?);
             }
         }
-        map
+        (file_map, non_vault)
     };
 
     let mut present_rel_paths: HashSet<String> = HashSet::new();
+    let mut seen_slugs: HashMap<String, String> = HashMap::new();
     let mut pending_pages: Vec<PageIndexInput> = Vec::new();
     let mut mtime_touch_updates: Vec<(i64, i64, i64)> = Vec::new();
     let now = now_unix();
 
     for file in discovered {
         report.files_scanned += 1;
+
+        let Some((derived_slug, folder_source)) = derive_slug_and_folder(&file.rel_path) else {
+            report.files_skipped_ignored_or_large += 1;
+            continue;
+        };
+
+        if is_reserved_repo_slug(&derived_slug) || non_vault_slugs.contains(&derived_slug) {
+            tracing::warn!(
+                "skipping vault file `{}`: slug `{derived_slug}` is reserved or owned by a repo doc",
+                file.rel_path
+            );
+            report.files_skipped_ignored_or_large += 1;
+            continue;
+        }
+
+        // Guard duplicate derived slugs across e.g. `global/foo.md` and `proj/foo.md` so they
+        // never thrash each other across incremental runs.
+        if let Some(first_rel) = seen_slugs.get(&derived_slug) {
+            tracing::warn!(
+                "skipping duplicate vault slug `{derived_slug}` in `{}` (already claimed by `{first_rel}`)",
+                file.rel_path
+            );
+            report.files_skipped_ignored_or_large += 1;
+            continue;
+        }
+        seen_slugs.insert(derived_slug.clone(), file.rel_path.clone());
         present_rel_paths.insert(file.rel_path.clone());
 
         if !full
-            && let Some((_, old_mtime, old_size, _)) = existing_files.get(&file.rel_path)
-            && *old_mtime == file.mtime_ns
-            && *old_size == file.size_bytes
+            && let Some(existing) = existing_files.get(&file.rel_path)
+            && existing.mtime_ns == file.mtime_ns
+            && existing.size_bytes == file.size_bytes
         {
             report.files_skipped_unchanged += 1;
             continue;
@@ -1239,10 +1420,10 @@ pub fn index_vault(db: &Db, vault_dir: &Path, full: bool) -> Result<IndexReport>
         let hash = blake3::hash(&raw_bytes).to_hex().to_string();
 
         if !full
-            && let Some((file_id, _, _, old_hash)) = existing_files.get(&file.rel_path)
-            && old_hash == &hash
+            && let Some(existing) = existing_files.get(&file.rel_path)
+            && existing.blake3 == hash
         {
-            mtime_touch_updates.push((*file_id, file.mtime_ns, file.size_bytes));
+            mtime_touch_updates.push((existing.id, file.mtime_ns, file.size_bytes));
             report.files_skipped_unchanged += 1;
             continue;
         }
@@ -1250,17 +1431,18 @@ pub fn index_vault(db: &Db, vault_dir: &Path, full: bool) -> Result<IndexReport>
         let raw_text = String::from_utf8_lossy(&raw_bytes);
         let (fm, body, body_start_line) = parse_frontmatter(&raw_text);
 
-        let Some((derived_slug, folder_source)) = derive_slug_and_folder(&file.rel_path) else {
-            report.files_skipped_ignored_or_large += 1;
-            continue;
-        };
-
         let source_name = match fm.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(s) if s.eq_ignore_ascii_case(GLOBAL_DIR) || s.eq_ignore_ascii_case(VAULT_SOURCE_NAME) => {
+            Some(s)
+                if s.eq_ignore_ascii_case(GLOBAL_DIR)
+                    || s.eq_ignore_ascii_case(VAULT_SOURCE_NAME) =>
+            {
                 VAULT_SOURCE_NAME.to_string()
             }
-            Some(s) if validate_source_segment(s).is_ok() => s.to_string(),
-            _ => folder_source,
+            Some(s) => match validate_source_segment(s) {
+                Ok(valid) => valid,
+                Err(_) => folder_source,
+            },
+            None => folder_source,
         };
 
         let title = fm
@@ -1298,7 +1480,7 @@ pub fn index_vault(db: &Db, vault_dir: &Path, full: bool) -> Result<IndexReport>
     let to_prune: Vec<i64> = existing_files
         .iter()
         .filter(|(rel, _)| !present_rel_paths.contains(*rel))
-        .map(|(_, (id, _, _, _))| *id)
+        .map(|(_, entry)| entry.id)
         .collect();
 
     // Apply page upserts in batches so SQLite WAL write locks stay brief.
@@ -1381,11 +1563,12 @@ pub fn index_vault(db: &Db, vault_dir: &Path, full: bool) -> Result<IndexReport>
 fn collect_vault_markdown(
     canon_vault: &Path,
     dir: &Path,
+    visited_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<DiscoveredVaultFile>,
 ) -> Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(BrainError::Io(e)),
     };
 
@@ -1404,7 +1587,15 @@ fn collect_vault_markdown(
             Ok(m) => m,
             Err(_) => continue,
         };
+
+        // Never recurse into symlinked directories (prevents symlink loops and vault escapes).
         if meta.file_type().is_symlink() {
+            let Ok(target_meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if target_meta.is_dir() {
+                continue;
+            }
             let Ok(canon) = fs::canonicalize(&path) else {
                 continue;
             };
@@ -1413,8 +1604,14 @@ fn collect_vault_markdown(
             }
         }
 
-        if path.is_dir() {
-            collect_vault_markdown(canon_vault, &path, out)?;
+        if meta.file_type().is_dir() {
+            let Ok(canon_dir) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canon_dir.starts_with(canon_vault) || !visited_dirs.insert(canon_dir.clone()) {
+                continue;
+            }
+            collect_vault_markdown(canon_vault, &canon_dir, visited_dirs, out)?;
         } else if path.is_file() {
             let is_md = path
                 .extension()
@@ -1450,15 +1647,15 @@ fn collect_vault_markdown(
 }
 
 fn derive_slug_and_folder(rel_path: &str) -> Option<(String, String)> {
-    let without_ext = rel_path.strip_suffix(".md")?;
+    let without_ext = strip_md_suffix_ci(rel_path)?;
     if let Some((first, rest)) = without_ext.split_once('/') {
         let slug = normalize_slug(rest).ok()?;
         let source = if first.eq_ignore_ascii_case(GLOBAL_DIR)
             || first.eq_ignore_ascii_case(VAULT_SOURCE_NAME)
         {
             VAULT_SOURCE_NAME.to_string()
-        } else if validate_source_segment(first).is_ok() {
-            first.to_string()
+        } else if let Ok(valid) = validate_source_segment(first) {
+            valid
         } else {
             VAULT_SOURCE_NAME.to_string()
         };
@@ -1484,7 +1681,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_path_traversal_and_invalid_sources() {
+    fn rejects_path_traversal_reserved_repo_prefix_and_symlink_dir_creation() {
         let (_tmp, db, vault_dir) = test_db();
         let err = put_page(
             &db,
@@ -1500,6 +1697,22 @@ mod tests {
             },
         );
         assert!(matches!(err, Err(BrainError::InvalidSlug(_, _))));
+
+        // Reserve `repo/` slug prefix for indexed repository docs.
+        let repo_prefix_err = put_page(
+            &db,
+            &vault_dir,
+            PutPageParams {
+                slug: "repo/my-app/readme".into(),
+                title: "Reserved".into(),
+                body: "blocked".into(),
+                kind: PageKind::Doc,
+                tags: vec![],
+                source: None,
+                summary: None,
+            },
+        );
+        assert!(matches!(repo_prefix_err, Err(BrainError::InvalidSlug(_, _))));
 
         let err2 = put_page(
             &db,
@@ -1518,7 +1731,7 @@ mod tests {
 
         #[cfg(unix)]
         {
-            // Verify symlink escaping vault is blocked by canonical containment guard.
+            // Verify symlink escaping vault is blocked BEFORE creating nested subdirectories!
             let outside = TempDir::new().unwrap();
             let escape_dir = vault_dir.join("global").join("escape");
             fs::create_dir_all(vault_dir.join("global")).unwrap();
@@ -1527,7 +1740,7 @@ mod tests {
                 &db,
                 &vault_dir,
                 PutPageParams {
-                    slug: "escape/pwn".into(),
+                    slug: "escape/nested/deep/pwn".into(),
                     title: "Symlink Escape".into(),
                     body: "blocked".into(),
                     kind: PageKind::Note,
@@ -1537,39 +1750,90 @@ mod tests {
                 },
             );
             assert!(matches!(sym_err, Err(BrainError::InvalidPath(_, _))));
+            assert!(
+                !outside.path().join("nested").exists(),
+                "safe_vault_path must never create subdirectories through an escaping symlink"
+            );
         }
     }
 
     #[test]
-    fn put_get_list_backlinks_and_delete_round_trip() {
+    fn refuses_to_overwrite_non_vault_page() {
+        let (_tmp, db, vault_dir) = test_db();
+        db.with_write_tx(|tx| {
+            let repo_id = Db::ensure_named_source(tx, "my-repo", SourceKind::Repo, "/tmp/my-repo")?;
+            tx.execute(
+                "INSERT INTO files(source_id, rel_path, blake3, mtime_ns, size_bytes, lang, indexed_at)
+                 VALUES (?1, 'docs/guide.md', 'h1', 1, 20, 'markdown', 1)",
+                params![repo_id],
+            )?;
+            let fid = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO pages(slug, source_id, file_id, title, kind, tags_json, frontmatter_json, summary, updated_at)
+                 VALUES ('docs/guide', ?1, ?2, 'Repo Guide', 'doc', '[]', '{}', 'Owned by repo', 1)",
+                params![repo_id, fid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let err = put_page(
+            &db,
+            &vault_dir,
+            PutPageParams {
+                slug: "docs/guide".into(),
+                title: "Hijack".into(),
+                body: "should fail".into(),
+                kind: PageKind::Note,
+                tags: vec![],
+                source: None,
+                summary: None,
+            },
+        );
+        assert!(matches!(err, Err(BrainError::InvalidArgument(_))));
+        assert!(!vault_dir.join("global/docs/guide.md").exists());
+    }
+
+    #[test]
+    fn put_get_list_backlinks_dotted_symbols_and_like_escaping() {
         let (_tmp, db, vault_dir) = test_db();
 
-        // Seed a code symbol so `code_ref` backlinks resolve against real symbols too.
+        // Seed code symbols including `AuthService::verify_token` and decoy `AuthService::verifyXtoken`.
         db.with_write_tx(|tx| {
             let repo_id = Db::ensure_named_source(tx, "my-repo", SourceKind::Repo, "/tmp/repo")?;
             tx.execute(
                 "INSERT INTO files(source_id, rel_path, blake3, mtime_ns, size_bytes, lang, indexed_at)
-                 VALUES (?1, 'src/auth.rs', 'abc', 1, 10, 'rust', 1)",
+                 VALUES (?1, 'src/auth.ts', 'abc', 1, 10, 'typescript', 1)",
                 params![repo_id],
             )?;
             let fid = tx.last_insert_rowid();
             tx.execute(
                 "INSERT INTO symbols(file_id, source_id, name, qualified_name, kind, signature, doc_comment, ident_tokens, start_line, end_line, is_exported)
-                 VALUES (?1, ?2, 'handleAuth', 'src/auth.rs::handleAuth', 'fn', 'pub fn handleAuth()', 'Handles auth', 'handleauth handle auth', 1, 10, 1)",
+                 VALUES (?1, ?2, 'handleAuth', 'src/auth.ts::handleAuth', 'fn', 'export function handleAuth()', 'Handles auth', 'handleauth handle auth', 1, 10, 1)",
+                params![fid, repo_id],
+            )?;
+            tx.execute(
+                "INSERT INTO symbols(file_id, source_id, name, qualified_name, kind, signature, doc_comment, ident_tokens, start_line, end_line, is_exported)
+                 VALUES (?1, ?2, 'verify_token', 'src/auth.ts::AuthService::verify_token', 'method', 'verify_token()', 'Verifies token', 'verify token', 12, 20, 1)",
+                params![fid, repo_id],
+            )?;
+            tx.execute(
+                "INSERT INTO symbols(file_id, source_id, name, qualified_name, kind, signature, doc_comment, ident_tokens, start_line, end_line, is_exported)
+                 VALUES (?1, ?2, 'verifyXtoken', 'src/auth.ts::AuthService::verifyXtoken', 'method', 'verifyXtoken()', 'Decoy', 'verify x token', 22, 30, 1)",
                 params![fid, repo_id],
             )?;
             Ok(())
         })
         .unwrap();
 
-        // Create page A linking to not-yet-created page B + symbol `handleAuth`.
+        // Create page A linking to not-yet-created page B, `handleAuth`, and dotted `AuthService.verify_token`.
         let p_a = put_page(
             &db,
             &vault_dir,
             PutPageParams {
                 slug: "arch/auth-flow".into(),
                 title: "Auth Flow".into(),
-                body: "# Auth\n\nSee [[arch/sqlite-wal|WAL]] and `handleAuth`.\n".into(),
+                body: "# Auth\n\nSee [[arch/sqlite-wal|WAL]], `handleAuth`, and `AuthService.verify_token`.\n".into(),
                 kind: PageKind::Decision,
                 tags: vec!["auth".into(), "security".into()],
                 source: Some("my-repo".into()),
@@ -1580,6 +1844,21 @@ mod tests {
         assert_eq!(p_a.slug, "arch/auth-flow");
         assert_eq!(p_a.source, "my-repo");
         assert!(vault_dir.join("my-repo/arch/auth-flow.md").exists());
+
+        // Verify `AuthService.verify_token` resolved `dst_symbol_id` to `AuthService::verify_token`!
+        let resolved_qname: String = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT sy.qualified_name
+                 FROM links l
+                 JOIN symbols sy ON sy.id = l.dst_symbol_id
+                 WHERE l.dst_symbol = 'AuthService.verify_token'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(resolved_qname, "src/auth.ts::AuthService::verify_token");
 
         // Now create page B -> incoming link from page A must be backfilled!
         let _p_b = put_page(
@@ -1622,14 +1901,25 @@ mod tests {
         assert_eq!(bl_page.backlinks.len(), 1);
         assert_eq!(bl_page.linked_facts.len(), 1);
 
-        // Check backlinks for code symbol `handleAuth` AND qualified name `src/auth.rs::handleAuth`.
+        // Check backlinks for dotted AND `::` qualified symbol forms.
         let bl_sym = backlinks(&db, "handleAuth").unwrap();
         assert_eq!(bl_sym.backlinks.len(), 1);
         assert_eq!(bl_sym.backlinks[0].kind, "code_ref");
         assert_eq!(bl_sym.linked_facts.len(), 1);
 
-        let bl_qsym = backlinks(&db, "src/auth.rs::handleAuth").unwrap();
-        assert_eq!(bl_qsym.backlinks.len(), 1);
+        let bl_colon = backlinks(&db, "AuthService::verify_token").unwrap();
+        assert_eq!(bl_colon.backlinks.len(), 1);
+        assert_eq!(
+            bl_colon.backlinks[0].dst_symbol.as_deref(),
+            Some("AuthService.verify_token")
+        );
+
+        let bl_dot = backlinks(&db, "AuthService.verify_token").unwrap();
+        assert_eq!(bl_dot.backlinks.len(), 1);
+
+        // Decoy `verifyXtoken` MUST NOT match `verify_token` (proves LIKE `_` is escaped!).
+        let bl_decoy = backlinks(&db, "AuthService::verifyXtoken").unwrap();
+        assert!(bl_decoy.backlinks.is_empty());
 
         // List pages with filters.
         let decisions = list_pages(
@@ -1655,7 +1945,7 @@ mod tests {
     }
 
     #[test]
-    fn index_vault_skips_unchanged_and_prunes_deleted_and_ignores_facts_jsonl() {
+    fn index_vault_handles_uppercase_md_duplicates_symlink_loops_and_pruning() {
         let (_tmp, db, vault_dir) = test_db();
         put_page(
             &db,
@@ -1674,22 +1964,42 @@ mod tests {
         // Write facts.jsonl so index_vault must ignore it.
         fs::write(vault_dir.join("facts.jsonl"), "{\"op\":\"remember\"}\n").unwrap();
 
-        // Incremental index skips unchanged file.
-        let rep1 = index_vault(&db, &vault_dir, false).unwrap();
-        assert_eq!(rep1.files_scanned, 1);
-        assert_eq!(rep1.files_indexed, 0);
-        assert_eq!(rep1.files_skipped_unchanged, 1);
-        assert_eq!(rep1.files_removed, 0);
+        // Add an uppercase `.MD` file and a duplicate derived slug across `global/` and `proj/`.
+        fs::create_dir_all(vault_dir.join("global")).unwrap();
+        fs::create_dir_all(vault_dir.join("proj")).unwrap();
+        fs::write(vault_dir.join("global/UPPER.MD"), "# Upper\n\nCase test.\n").unwrap();
+        fs::write(vault_dir.join("global/dup.md"), "# Global Dup\n\nWinner.\n").unwrap();
+        fs::write(vault_dir.join("proj/dup.md"), "# Proj Dup\n\nDuplicate skipped.\n").unwrap();
 
-        // Full reindex indexes it again.
-        let rep2 = index_vault(&db, &vault_dir, true).unwrap();
-        assert_eq!(rep2.files_indexed, 1);
+        #[cfg(unix)]
+        {
+            // Self-referential symlink loop inside vault must NOT overflow stack.
+            std::os::unix::fs::symlink(vault_dir.join("global"), vault_dir.join("global/loop_dir"))
+                .unwrap();
+        }
+
+        let rep1 = index_vault(&db, &vault_dir, false).unwrap();
+        assert_eq!(rep1.files_scanned, 4);
+        assert_eq!(rep1.files_indexed, 2); // UPPER.MD + global/dup.md
+        assert_eq!(rep1.files_skipped_unchanged, 1); // notes/one.md
+        assert_eq!(rep1.files_skipped_ignored_or_large, 1); // proj/dup.md duplicate
+
+        // Second incremental run must be a clean no-op with ZERO duplicate thrashing!
+        let rep2 = index_vault(&db, &vault_dir, false).unwrap();
+        assert_eq!(rep2.files_indexed, 0);
+        assert_eq!(rep2.files_skipped_unchanged, 3);
+        assert_eq!(rep2.files_skipped_ignored_or_large, 1);
+
+        let upper_detail = get_page(&db, &vault_dir, "upper").unwrap();
+        assert_eq!(upper_detail.page.title, "Upper");
+
+        let dup_detail = get_page(&db, &vault_dir, "dup").unwrap();
+        assert_eq!(dup_detail.page.title, "Global Dup");
 
         // Delete file externally -> index_vault prunes it from DB.
         fs::remove_file(vault_dir.join("global/notes/one.md")).unwrap();
         let rep3 = index_vault(&db, &vault_dir, false).unwrap();
         assert_eq!(rep3.files_removed, 1);
-        assert!(list_pages(&db, ListPagesParams::default()).unwrap().is_empty());
     }
 
     #[test]

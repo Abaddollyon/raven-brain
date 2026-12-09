@@ -2,12 +2,14 @@ use crate::config::BrainConfig;
 use crate::db::{Db, VAULT_SOURCE_NAME};
 use crate::error::{BrainError, Result};
 use crate::search;
-use crate::text::{normalize_slug, now_unix, split_identifiers};
+use crate::text::{
+    normalize_slug, now_unix, split_identifiers, strip_verbatim_prefix, validate_source_segment,
+};
 use crate::types::*;
 use crate::vault;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -67,23 +69,23 @@ fn append_journal_entry(vault_dir: &Path, entry: &FactJournalEntry) -> Result<()
     Ok(())
 }
 
-fn normalize_source_name(source: Option<&str>) -> String {
+fn normalize_and_validate_source(source: Option<&str>) -> Result<String> {
     match source.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) if s.eq_ignore_ascii_case("global") => VAULT_SOURCE_NAME.to_string(),
-        Some(s) => s.to_string(),
-        None => VAULT_SOURCE_NAME.to_string(),
+        Some(s) if s.eq_ignore_ascii_case("global") || s.eq_ignore_ascii_case(VAULT_SOURCE_NAME) => {
+            Ok(VAULT_SOURCE_NAME.to_string())
+        }
+        Some(s) => validate_source_segment(s),
+        None => Ok(VAULT_SOURCE_NAME.to_string()),
     }
 }
 
 fn ensure_source_in_tx(tx: &Transaction<'_>, vault_dir: &Path, name: &str) -> Result<i64> {
-    if let Some(id) = Db::resolve_source_id(tx, name)? {
-        return Ok(id);
-    }
     let root = if name == VAULT_SOURCE_NAME {
-        vault_dir.to_path_buf()
+        strip_verbatim_prefix(vault_dir)
     } else {
-        vault_dir.join(name)
+        strip_verbatim_prefix(&vault_dir.join(name))
     };
+    // Delegates to Db::ensure_named_source which preserves existing `repo` sources without downgrading.
     Db::ensure_named_source(tx, name, SourceKind::Vault, &root.to_string_lossy())
 }
 
@@ -102,7 +104,8 @@ fn resolve_page_id_in_tx(tx: &Transaction<'_>, slug: Option<&str>) -> Result<Opt
 /// Persist a structured fact `(subject, predicate, object)`.
 ///
 /// Marks any conflicting active facts matching `(source_id, subject, predicate)` with a different
-/// `object` as `superseded`, and appends an fsynced JSONL record to `vault/facts.jsonl`.
+/// `object` as `superseded`, and appends an fsynced JSONL record to `vault/facts.jsonl` inside
+/// the `BEGIN IMMEDIATE` write transaction so DB commit order and journal order stay serialized.
 pub fn remember(db: &Db, vault_dir: &Path, params: RememberParams) -> Result<RememberResult> {
     let subject = params.subject.trim().to_string();
     let predicate = params.predicate.trim().to_string();
@@ -132,7 +135,7 @@ pub fn remember(db: &Db, vault_dir: &Path, params: RememberParams) -> Result<Rem
     }
     let confidence = raw_conf.clamp(0.0, 1.0);
     let rationale = params.rationale.unwrap_or_default().trim().to_string();
-    let source_name = normalize_source_name(params.source.as_deref());
+    let source_name = normalize_and_validate_source(params.source.as_deref())?;
     let page_slug = match params
         .page_slug
         .as_deref()
@@ -227,39 +230,39 @@ pub fn remember(db: &Db, vault_dir: &Path, params: RememberParams) -> Result<Rem
                 .optional()?,
         };
 
-        Ok((
-            FactRecord {
-                id: fact_id,
-                source: source_name.clone(),
-                page_slug: resolved_page_slug,
-                subject: subject.clone(),
-                predicate: predicate.clone(),
-                object: object.clone(),
-                rationale: rationale.clone(),
-                confidence,
-                status: FactStatus::Active,
-                created_at,
-                updated_at: now,
-                access_count,
-            },
-            superseded_ids,
-        ))
-    })?;
+        let fact = FactRecord {
+            id: fact_id,
+            source: source_name.clone(),
+            page_slug: resolved_page_slug,
+            subject: subject.clone(),
+            predicate: predicate.clone(),
+            object: object.clone(),
+            rationale: rationale.clone(),
+            confidence,
+            status: FactStatus::Active,
+            created_at,
+            updated_at: now,
+            access_count,
+        };
 
-    append_journal_entry(
-        vault_dir,
-        &FactJournalEntry::Remember {
-            fact_id: Some(fact.id),
-            source: fact.source.clone(),
-            page_slug: page_slug.or_else(|| fact.page_slug.clone()),
-            subject: fact.subject.clone(),
-            predicate: fact.predicate.clone(),
-            object: fact.object.clone(),
-            rationale: fact.rationale.clone(),
-            confidence: fact.confidence,
-            ts: now,
-        },
-    )?;
+        // Append + fsync journal INSIDE the BEGIN IMMEDIATE tx so DB and journal share lock order.
+        append_journal_entry(
+            vault_dir,
+            &FactJournalEntry::Remember {
+                fact_id: Some(fact.id),
+                source: fact.source.clone(),
+                page_slug: page_slug.clone().or_else(|| fact.page_slug.clone()),
+                subject: fact.subject.clone(),
+                predicate: fact.predicate.clone(),
+                object: fact.object.clone(),
+                rationale: fact.rationale.clone(),
+                confidence: fact.confidence,
+                ts: now,
+            },
+        )?;
+
+        Ok((fact, superseded_ids))
+    })?;
 
     Ok(RememberResult {
         fact,
@@ -400,22 +403,25 @@ fn extract_recall_terms(query: &str) -> Vec<String> {
     out
 }
 
-fn score_fact(
-    fact: &FactRecord,
-    query_lower: &str,
-    terms: &[String],
-    now: i64,
-) -> Option<f64> {
+fn score_fact(fact: &FactRecord, query_lower: &str, terms: &[String], now: i64) -> Option<f64> {
     let term_score = if terms.is_empty() {
         1.0
     } else {
-        let subj_l = format!("{} {}", fact.subject.to_lowercase(), split_identifiers(&fact.subject));
+        let subj_l = format!(
+            "{} {}",
+            fact.subject.to_lowercase(),
+            split_identifiers(&fact.subject)
+        );
         let pred_l = format!(
             "{} {}",
             fact.predicate.to_lowercase(),
             split_identifiers(&fact.predicate)
         );
-        let obj_l = format!("{} {}", fact.object.to_lowercase(), split_identifiers(&fact.object));
+        let obj_l = format!(
+            "{} {}",
+            fact.object.to_lowercase(),
+            split_identifiers(&fact.object)
+        );
         let rat_l = format!(
             "{} {}",
             fact.rationale.to_lowercase(),
@@ -481,7 +487,7 @@ fn score_fact(
     Some(total)
 }
 
-/// Soft-forget a structured fact (appending a tombstone to `vault/facts.jsonl`)
+/// Soft-forget a structured fact (appending a tombstone to `vault/facts.jsonl` inside the write tx)
 /// and/or delete a vault page by `slug`.
 pub fn forget(db: &Db, vault_dir: &Path, params: ForgetParams) -> Result<ForgetResult> {
     if params.fact_id.is_none()
@@ -502,7 +508,7 @@ pub fn forget(db: &Db, vault_dir: &Path, params: ForgetParams) -> Result<ForgetR
 
     if let Some(fid) = params.fact_id {
         let now = now_unix();
-        let tombstone_info: Option<(String, String, String, String)> = db.with_write_tx(|tx| {
+        let did_forget: bool = db.with_write_tx(|tx| {
             let existing: Option<(String, String, String, String, String)> = tx
                 .query_row(
                     "SELECT s.name, f.subject, f.predicate, f.object, f.status
@@ -515,10 +521,10 @@ pub fn forget(db: &Db, vault_dir: &Path, params: ForgetParams) -> Result<ForgetR
                 .optional()?;
 
             let Some((source, subject, predicate, object, status)) = existing else {
-                return Ok(None);
+                return Ok(false);
             };
             if status == "forgotten" {
-                return Ok(None);
+                return Ok(false);
             }
 
             tx.execute(
@@ -529,10 +535,8 @@ pub fn forget(db: &Db, vault_dir: &Path, params: ForgetParams) -> Result<ForgetR
                 "DELETE FROM embeddings WHERE target_kind = 'fact' AND target_id = ?1",
                 params![fid],
             )?;
-            Ok(Some((source, subject, predicate, object)))
-        })?;
 
-        if let Some((source, subject, predicate, object)) = tombstone_info {
+            // Append + fsync tombstone INSIDE the write tx to match DB commit order.
             append_journal_entry(
                 vault_dir,
                 &FactJournalEntry::Forget {
@@ -544,6 +548,10 @@ pub fn forget(db: &Db, vault_dir: &Path, params: ForgetParams) -> Result<ForgetR
                     ts: now,
                 },
             )?;
+            Ok(true)
+        })?;
+
+        if did_forget {
             forgotten_fact_id = Some(fid);
             changed = true;
         }
@@ -564,7 +572,10 @@ pub fn forget(db: &Db, vault_dir: &Path, params: ForgetParams) -> Result<ForgetR
     })
 }
 
-/// Replay `vault/facts.jsonl` cleanly into a freshly rebuilt DB (`doctor --rebuild`).
+/// Replay `vault/facts.jsonl` cleanly into an empty `facts` table (`doctor --rebuild`).
+///
+/// Refuses to replay into a non-empty `facts` table, tracks `orig_fact_id -> replayed_id`,
+/// and scopes fallback `Forget` tombstones to a single matching row (`ORDER BY id ASC LIMIT 1`).
 pub fn replay_facts_jsonl(db: &Db, vault_dir: &Path) -> Result<usize> {
     let path = facts_jsonl_path(vault_dir);
     if !path.exists() {
@@ -597,7 +608,18 @@ pub fn replay_facts_jsonl(db: &Db, vault_dir: &Path) -> Result<usize> {
     }
 
     let replayed = db.with_write_tx(|tx| {
+        let existing_count: i64 =
+            tx.query_row("SELECT COUNT(*) FROM facts", [], |r| r.get(0))?;
+        if existing_count > 0 {
+            return Err(BrainError::InvalidArgument(format!(
+                "cannot replay `{}` into non-empty `facts` table ({existing_count} rows exist)",
+                path.display()
+            )));
+        }
+
+        let mut id_map: HashMap<i64, i64> = HashMap::new();
         let mut count = 0usize;
+
         for entry in &entries {
             match entry {
                 FactJournalEntry::Remember {
@@ -611,11 +633,15 @@ pub fn replay_facts_jsonl(db: &Db, vault_dir: &Path) -> Result<usize> {
                     confidence,
                     ts,
                 } => {
-                    let source_name = normalize_source_name(Some(source));
+                    let source_name = match normalize_and_validate_source(Some(source)) {
+                        Ok(valid) => valid,
+                        Err(err) => {
+                            tracing::warn!("skipping journal entry with invalid source `{source}`: {err}");
+                            continue;
+                        }
+                    };
                     let source_id = ensure_source_in_tx(tx, vault_dir, &source_name)?;
-                    let norm_page = page_slug
-                        .as_deref()
-                        .and_then(|s| normalize_slug(s).ok());
+                    let norm_page = page_slug.as_deref().and_then(|s| normalize_slug(s).ok());
                     let page_id = resolve_page_id_in_tx(tx, norm_page.as_deref())?;
                     let conf = if confidence.is_finite() {
                         confidence.clamp(0.0, 1.0)
@@ -626,7 +652,8 @@ pub fn replay_facts_jsonl(db: &Db, vault_dir: &Path) -> Result<usize> {
                     // Supersede conflicting active facts for `(source_id, subject, predicate)`.
                     let mut stmt = tx.prepare(
                         "SELECT id, object FROM facts
-                         WHERE source_id = ?1 AND subject = ?2 AND predicate = ?3 AND status = 'active'",
+                         WHERE source_id = ?1 AND subject = ?2 AND predicate = ?3 AND status = 'active'
+                         ORDER BY id ASC",
                     )?;
                     let active_rows: Vec<(i64, String)> = stmt
                         .query_map(params![source_id, subject, predicate], |r| {
@@ -647,7 +674,7 @@ pub fn replay_facts_jsonl(db: &Db, vault_dir: &Path) -> Result<usize> {
                         }
                     }
 
-                    if let Some(eid) = exact_id {
+                    let replayed_id = if let Some(eid) = exact_id {
                         tx.execute(
                             "UPDATE facts
                              SET page_id = COALESCE(?2, page_id),
@@ -657,16 +684,16 @@ pub fn replay_facts_jsonl(db: &Db, vault_dir: &Path) -> Result<usize> {
                              WHERE id = ?1",
                             params![eid, page_id, rationale, conf, ts],
                         )?;
+                        eid
                     } else {
-                        // Preserve original `fact_id` if available and unused.
                         let id_available = match fact_id {
-                            Some(fid) => tx
+                            Some(fid) if *fid > 0 => tx
                                 .query_row(
                                     "SELECT EXISTS(SELECT 1 FROM facts WHERE id = ?1)",
                                     params![fid],
                                     |r| r.get::<_, i64>(0),
                                 )? == 0,
-                            None => false,
+                            _ => false,
                         };
                         if id_available && let Some(fid) = fact_id {
                             tx.execute(
@@ -677,16 +704,22 @@ pub fn replay_facts_jsonl(db: &Db, vault_dir: &Path) -> Result<usize> {
                                     conf, ts
                                 ],
                             )?;
+                            *fid
                         } else {
                             tx.execute(
                                 "INSERT INTO facts(source_id, page_id, subject, predicate, object, rationale, confidence, status, created_at, updated_at, last_accessed_at, access_count)
                                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?8, ?8, 0)",
                                 params![
-                                    source_id, page_id, subject, predicate, object, rationale,
-                                    conf, ts
+                                    source_id, page_id, subject, predicate, object, rationale, conf,
+                                    ts
                                 ],
                             )?;
+                            tx.last_insert_rowid()
                         }
+                    };
+
+                    if let Some(orig_fid) = fact_id {
+                        id_map.insert(*orig_fid, replayed_id);
                     }
                     count += 1;
                 }
@@ -699,24 +732,35 @@ pub fn replay_facts_jsonl(db: &Db, vault_dir: &Path) -> Result<usize> {
                     ts,
                 } => {
                     let mut updated = 0usize;
-                    if let Some(fid) = fact_id {
+                    if let Some(orig_fid) = fact_id {
+                        let target_id = id_map.get(orig_fid).copied().unwrap_or(*orig_fid);
                         updated = tx.execute(
                             "UPDATE facts SET status = 'forgotten', updated_at = ?2 WHERE id = ?1",
-                            params![fid, ts],
+                            params![target_id, ts],
                         )?;
                     }
                     if updated == 0
                         && let (Some(subj), Some(pred), Some(obj)) = (subject, predicate, object)
+                        && let Ok(src_name) = normalize_and_validate_source(source.as_deref())
+                        && let Some(sid) = Db::resolve_source_id(tx, &src_name)?
                     {
-                        let src_name = normalize_source_name(source.as_deref());
-                        if let Some(sid) = Db::resolve_source_id(tx, &src_name)? {
-                            tx.execute(
-                                "UPDATE facts
-                                 SET status = 'forgotten', updated_at = ?5
-                                 WHERE source_id = ?1 AND subject = ?2 AND predicate = ?3 AND object = ?4",
-                                params![sid, subj, pred, obj, ts],
-                            )?;
-                        }
+                        // Limit fallback Forget to a single oldest non-forgotten row so forgetting
+                        // an older superseded triple never deletes a later re-remembered active fact.
+                        tx.execute(
+                            "UPDATE facts
+                             SET status = 'forgotten', updated_at = ?5
+                             WHERE id = (
+                                 SELECT id FROM facts
+                                 WHERE source_id = ?1
+                                   AND subject = ?2
+                                   AND predicate = ?3
+                                   AND object = ?4
+                                   AND status != 'forgotten'
+                                 ORDER BY id ASC
+                                 LIMIT 1
+                             )",
+                            params![sid, subj, pred, obj, ts],
+                        )?;
                     }
                     count += 1;
                 }
@@ -742,7 +786,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_remember_and_forget_arguments() {
+    fn validates_remember_sources_and_forget_arguments() {
         let (_tmp, db, vault_dir) = test_env();
         assert!(matches!(
             remember(
@@ -760,6 +804,28 @@ mod tests {
             ),
             Err(BrainError::InvalidArgument(_))
         ));
+        // Reject path-traversal and reserved source segments.
+        for bad_src in ["../../etc", "CON", "foo/bar", ".hidden"] {
+            assert!(
+                matches!(
+                    remember(
+                        &db,
+                        &vault_dir,
+                        RememberParams {
+                            subject: "s".into(),
+                            predicate: "p".into(),
+                            object: "o".into(),
+                            rationale: None,
+                            source: Some(bad_src.into()),
+                            page_slug: None,
+                            confidence: None,
+                        }
+                    ),
+                    Err(BrainError::InvalidArgument(_))
+                ),
+                "expected invalid source `{bad_src}` to be rejected"
+            );
+        }
         assert!(matches!(
             forget(
                 &db,
@@ -771,6 +837,118 @@ mod tests {
             ),
             Err(BrainError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn remember_preserves_existing_repo_source_kind() {
+        let (_tmp, db, vault_dir) = test_env();
+        db.with_write_tx(|tx| {
+            Db::ensure_named_source(tx, "my-repo", SourceKind::Repo, "/code/my-repo")
+        })
+        .unwrap();
+
+        remember(
+            &db,
+            &vault_dir,
+            RememberParams {
+                subject: "my-repo".into(),
+                predicate: "uses".into(),
+                object: "rust".into(),
+                rationale: None,
+                source: Some("my-repo".into()),
+                page_slug: None,
+                confidence: Some(1.0),
+            },
+        )
+        .unwrap();
+
+        let statuses = db.list_source_statuses().unwrap();
+        let repo = statuses.iter().find(|s| s.name == "my-repo").unwrap();
+        assert_eq!(repo.kind, SourceKind::Repo);
+        assert_eq!(repo.root_path, "/code/my-repo");
+    }
+
+    #[test]
+    fn replay_guards_non_empty_table_maps_ids_and_limits_fallback_forget() {
+        let (tmp, db, vault_dir) = test_env();
+        let cfg = BrainConfig::default();
+
+        // Populate 1 fact -> replaying into non-empty DB must error!
+        remember(
+            &db,
+            &vault_dir,
+            RememberParams {
+                subject: "guard".into(),
+                predicate: "state".into(),
+                object: "non-empty".into(),
+                rationale: None,
+                source: None,
+                page_slug: None,
+                confidence: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            replay_facts_jsonl(&db, &vault_dir),
+            Err(BrainError::InvalidArgument(_))
+        ));
+
+        // Now test a custom journal exercising:
+        // 1) Remembering (svc, mode, A) with id=10 -> superseded by (svc, mode, B) -> re-remembered (svc, mode, A) with id=30
+        // 2) Fallback Forget (no fact_id) for (svc, mode, A) -> must only forget the oldest superseded row (id=10), leaving active id=30 intact!
+        // 3) Remember (x, y, z) with colliding orig_fact_id=10 -> remapped to new id -> Forget(fact_id=10) forgets remapped row via `id_map`!
+        let db_path = tmp.path().join("replay_test.db");
+        let replay_vault = tmp.path().join("replay_vault");
+        let fresh_db = Db::open(db_path, &replay_vault).unwrap();
+
+        let journal_lines = [
+            serde_json::json!({"op":"remember","fact_id":10,"source":"vault","subject":"svc","predicate":"mode","object":"A","ts":100}),
+            serde_json::json!({"op":"remember","fact_id":20,"source":"vault","subject":"svc","predicate":"mode","object":"B","ts":200}),
+            serde_json::json!({"op":"remember","fact_id":30,"source":"vault","subject":"svc","predicate":"mode","object":"A","ts":300}),
+            serde_json::json!({"op":"forget","source":"vault","subject":"svc","predicate":"mode","object":"A","ts":400}),
+            serde_json::json!({"op":"remember","fact_id":10,"source":"vault","subject":"remapped","predicate":"k","object":"v","ts":500}),
+            serde_json::json!({"op":"forget","fact_id":10,"ts":600}),
+        ];
+        let mut content = String::new();
+        for j in &journal_lines {
+            content.push_str(&j.to_string());
+            content.push('\n');
+        }
+        fs::write(replay_vault.join("facts.jsonl"), content).unwrap();
+
+        let count = replay_facts_jsonl(&fresh_db, &replay_vault).unwrap();
+        assert_eq!(count, 6);
+
+        // Active (svc, mode, A) at id=30 MUST still be active!
+        let rec = recall(
+            &fresh_db,
+            &cfg,
+            RecallParams {
+                query: "svc".into(),
+                source: None,
+                include_superseded: false,
+                limit: Some(10),
+            },
+        )
+        .unwrap();
+        assert_eq!(rec.facts.len(), 1);
+        assert_eq!(rec.facts[0].id, 30);
+        assert_eq!(rec.facts[0].object, "A");
+        assert_eq!(rec.facts[0].status, FactStatus::Active);
+
+        // Remapped fact was forgotten cleanly via `id_map`!
+        let rec_remapped = recall(
+            &fresh_db,
+            &cfg,
+            RecallParams {
+                query: "remapped".into(),
+                source: None,
+                include_superseded: true,
+                limit: Some(10),
+            },
+        )
+        .unwrap();
+        assert!(rec_remapped.facts.is_empty());
     }
 
     #[test]

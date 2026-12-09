@@ -3,7 +3,7 @@ pub mod rank;
 
 use crate::config::BrainConfig;
 use crate::db::{Db, VAULT_SOURCE_NAME};
-use crate::embed::{build_embedder, has_embeddings, vector_search};
+use crate::embed::{build_embedder, has_embeddings_on, vector_search_on};
 use crate::error::Result;
 use crate::search::query::{ParsedSearchQuery, normalize_lang_filter, parse_search_query};
 use crate::search::rank::{
@@ -49,6 +49,7 @@ enum KindFilter {
     OnlyFacts,
     PageKind(String),
     SymbolKind(String),
+    Unknown,
 }
 
 impl KindFilter {
@@ -63,7 +64,7 @@ impl KindFilter {
             "note" | "decision" | "doc" | "entity" => Self::PageKind(k),
             "fn" | "method" | "class" | "struct" | "trait" | "interface" | "enum" | "type"
             | "const" | "mod" => Self::SymbolKind(k),
-            _ => Self::All,
+            _ => Self::Unknown,
         }
     }
 
@@ -84,7 +85,7 @@ impl KindFilter {
             Self::OnlyChunks | Self::PageKind(_) => Some("chunk"),
             Self::OnlySymbols | Self::SymbolKind(_) => Some("symbol"),
             Self::OnlyFacts => Some("fact"),
-            Self::All => None,
+            Self::All | Self::Unknown => None,
         }
     }
 }
@@ -110,11 +111,48 @@ struct Candidate {
     vec_sim: Option<f64>,
 }
 
+#[derive(Debug, Default)]
+struct GraphDegrees {
+    page_in_links: HashMap<i64, i64>,
+    page_out_links: HashMap<i64, i64>,
+    symbol_vault_refs: HashMap<i64, i64>,
+    symbol_code_edges: HashMap<i64, i64>,
+}
+
+impl GraphDegrees {
+    fn weighted_for(&self, cand: &Candidate) -> f64 {
+        match cand.key {
+            HitKey::Chunk(_) => {
+                let Some(pid) = cand.page_id else {
+                    return 0.0;
+                };
+                let in_cnt = *self.page_in_links.get(&pid).unwrap_or(&0) as f64;
+                let out_cnt = *self.page_out_links.get(&pid).unwrap_or(&0) as f64;
+                in_cnt * 1.5 + out_cnt * 0.5
+            }
+            HitKey::Symbol(sid) => {
+                let vault_refs = *self.symbol_vault_refs.get(&sid).unwrap_or(&0) as f64;
+                let code_edges = *self.symbol_code_edges.get(&sid).unwrap_or(&0) as f64;
+                vault_refs * 2.0 + code_edges * 0.5
+            }
+            HitKey::Fact(_) => {
+                let Some(pid) = cand.page_id else {
+                    return 0.0;
+                };
+                let in_cnt = *self.page_in_links.get(&pid).unwrap_or(&0) as f64;
+                let out_cnt = *self.page_out_links.get(&pid).unwrap_or(&0) as f64;
+                1.5 + (in_cnt + out_cnt) * 0.5
+            }
+        }
+    }
+}
+
 /// 3-stage hybrid search:
 /// 1. Weighted BM25 across `chunks_fts` and `symbols_fts` (+ active `facts` lexical match).
-/// 2. Optional vector cosine scan via `embed::vector_search` fused with RRF (`k = 60`).
-/// 3. Bounded boosts (graph proximity `+0..0.15`, decision/active priority, 90-day recency `+0..0.10`)
-///    and match-centered snippets.
+/// 2. Optional vector cosine scan via `embed::vector_search_on` fused with RRF (`k = 60`),
+///    reusing a single SQLite connection.
+/// 3. Batched graph proximity boosts (`+0..0.15`), decision/active priority, 90-day recency
+///    (`+0..0.10`), and match-centered snippets.
 pub fn search(db: &Db, config: &BrainConfig, params: SearchParams) -> Result<SearchResponse> {
     let parsed = parse_search_query(&params.query);
     let raw_source = params.source.or_else(|| parsed.source.clone());
@@ -137,6 +175,15 @@ pub fn search(db: &Db, config: &BrainConfig, params: SearchParams) -> Result<Sea
         .filter(|l| !l.is_empty());
 
     let kind_filter = KindFilter::parse(effective_kind.as_deref());
+    if matches!(kind_filter, KindFilter::Unknown) {
+        return Ok(SearchResponse {
+            query: params.query,
+            mode: "lexical".into(),
+            hits: Vec::new(),
+            untrusted_note: UNTRUSTED_DATA_NOTE,
+        });
+    }
+
     let limit = params
         .limit
         .unwrap_or(config.search.limit)
@@ -147,6 +194,7 @@ pub fn search(db: &Db, config: &BrainConfig, params: SearchParams) -> Result<Sea
         .clamp(64, 4000);
     let candidate_limit = (limit * 4).max(40);
 
+    // Single SQLite connection reused across lexical retrieval, vector checks/scan, and graph boosts.
     let conn = db.connect()?;
     let source_id = match effective_source.as_deref() {
         Some(name) => match Db::resolve_source_id(&conn, name)? {
@@ -225,14 +273,14 @@ pub fn search(db: &Db, config: &BrainConfig, params: SearchParams) -> Result<Sea
 
     if embeddings_configured
         && !parsed.text.is_empty()
-        && has_embeddings(db, &embed_cfg.model, source_id)?
+        && has_embeddings_on(&conn, &embed_cfg.model, source_id)?
     {
         match build_embedder(embed_cfg) {
             Ok(Some(embedder)) => match embedder.embed_batch(std::slice::from_ref(&parsed.text)) {
                 Ok(mut vecs) if !vecs.is_empty() => {
                     let query_vec = vecs.remove(0);
-                    let vec_hits = vector_search(
-                        db,
+                    let vec_hits = vector_search_on(
+                        &conn,
                         &embed_cfg.model,
                         &query_vec,
                         source_id,
@@ -282,8 +330,10 @@ pub fn search(db: &Db, config: &BrainConfig, params: SearchParams) -> Result<Sea
     }
 
     // -----------------------------------------------------------------------
-    // Stage 3: Bounded boosts (graph proximity, priority, 90-day recency) + snippets
+    // Stage 3: Batched graph degrees + bounded boosts + centered snippets
     // -----------------------------------------------------------------------
+    let graph_degrees = load_graph_degrees(&conn, candidates.values())?;
+
     let hybrid = mode == "hybrid";
     let now = now_unix();
     let mut scored_hits: Vec<SearchHit> = Vec::with_capacity(candidates.len());
@@ -301,7 +351,7 @@ pub fn search(db: &Db, config: &BrainConfig, params: SearchParams) -> Result<Sea
             signals.push("rrf".to_string());
         }
 
-        let weighted_degree = compute_graph_degree(&conn, &cand)?;
+        let weighted_degree = graph_degrees.weighted_for(&cand);
         let g_boost = graph_proximity_boost(weighted_degree);
         if g_boost > 0.001 {
             signals.push("graph".to_string());
@@ -357,6 +407,90 @@ pub fn search(db: &Db, config: &BrainConfig, params: SearchParams) -> Result<Sea
         hits: scored_hits,
         untrusted_note: UNTRUSTED_DATA_NOTE,
     })
+}
+
+fn load_graph_degrees<'a>(
+    conn: &Connection,
+    candidates: impl Iterator<Item = &'a Candidate>,
+) -> Result<GraphDegrees> {
+    let mut page_ids_set: HashSet<i64> = HashSet::new();
+    let mut symbol_ids_set: HashSet<i64> = HashSet::new();
+
+    for cand in candidates {
+        match cand.key {
+            HitKey::Chunk(_) | HitKey::Fact(_) => {
+                if let Some(pid) = cand.page_id {
+                    page_ids_set.insert(pid);
+                }
+            }
+            HitKey::Symbol(sid) => {
+                symbol_ids_set.insert(sid);
+            }
+        }
+    }
+
+    let mut degrees = GraphDegrees::default();
+
+    let page_ids: Vec<i64> = page_ids_set.into_iter().collect();
+    for chunk in page_ids.chunks(400) {
+        let ph = vec!["?"; chunk.len()].join(", ");
+
+        let sql_in = format!(
+            "SELECT dst_page_id, COUNT(*) FROM links WHERE dst_page_id IN ({ph}) GROUP BY dst_page_id"
+        );
+        let mut stmt = conn.prepare(&sql_in)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+        while let Some(r) = rows.next()? {
+            degrees.page_in_links.insert(r.get(0)?, r.get(1)?);
+        }
+
+        let sql_out = format!(
+            "SELECT src_page_id, COUNT(*) FROM links WHERE src_page_id IN ({ph}) GROUP BY src_page_id"
+        );
+        let mut stmt = conn.prepare(&sql_out)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+        while let Some(r) = rows.next()? {
+            degrees.page_out_links.insert(r.get(0)?, r.get(1)?);
+        }
+    }
+
+    let symbol_ids: Vec<i64> = symbol_ids_set.into_iter().collect();
+    for chunk in symbol_ids.chunks(400) {
+        let ph = vec!["?"; chunk.len()].join(", ");
+
+        let sql_vrefs = format!(
+            "SELECT dst_symbol_id, COUNT(*) FROM links WHERE dst_symbol_id IN ({ph}) GROUP BY dst_symbol_id"
+        );
+        let mut stmt = conn.prepare(&sql_vrefs)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+        while let Some(r) = rows.next()? {
+            degrees.symbol_vault_refs.insert(r.get(0)?, r.get(1)?);
+        }
+
+        let sql_callee = format!(
+            "SELECT callee_symbol_id, COUNT(*) FROM symbol_edges WHERE callee_symbol_id IN ({ph}) GROUP BY callee_symbol_id"
+        );
+        let mut stmt = conn.prepare(&sql_callee)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+        while let Some(r) = rows.next()? {
+            let sid: i64 = r.get(0)?;
+            let cnt: i64 = r.get(1)?;
+            *degrees.symbol_code_edges.entry(sid).or_insert(0) += cnt;
+        }
+
+        let sql_caller = format!(
+            "SELECT caller_symbol_id, COUNT(*) FROM symbol_edges WHERE caller_symbol_id IN ({ph}) GROUP BY caller_symbol_id"
+        );
+        let mut stmt = conn.prepare(&sql_caller)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+        while let Some(r) = rows.next()? {
+            let sid: i64 = r.get(0)?;
+            let cnt: i64 = r.get(1)?;
+            *degrees.symbol_code_edges.entry(sid).or_insert(0) += cnt;
+        }
+    }
+
+    Ok(degrees)
 }
 
 fn query_chunks_lexical(
@@ -991,57 +1125,12 @@ fn hydrate_vector_candidate(
     }
 }
 
-fn compute_graph_degree(conn: &Connection, cand: &Candidate) -> Result<f64> {
-    match cand.key {
-        HitKey::Chunk(_) => {
-            let Some(pid) = cand.page_id else {
-                return Ok(0.0);
-            };
-            let in_cnt: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM links WHERE dst_page_id = ?1",
-                params![pid],
-                |r| r.get(0),
-            )?;
-            let out_cnt: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM links WHERE src_page_id = ?1",
-                params![pid],
-                |r| r.get(0),
-            )?;
-            Ok((in_cnt as f64) * 1.5 + (out_cnt as f64) * 0.5)
-        }
-        HitKey::Symbol(sid) => {
-            let vault_refs: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM links WHERE dst_symbol_id = ?1",
-                params![sid],
-                |r| r.get(0),
-            )?;
-            let code_edges: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM symbol_edges WHERE callee_symbol_id = ?1 OR caller_symbol_id = ?1",
-                params![sid],
-                |r| r.get(0),
-            )?;
-            Ok((vault_refs as f64) * 2.0 + (code_edges as f64) * 0.5)
-        }
-        HitKey::Fact(_) => {
-            let Some(pid) = cand.page_id else {
-                return Ok(0.0);
-            };
-            let links_cnt: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM links WHERE dst_page_id = ?1 OR src_page_id = ?1",
-                params![pid],
-                |r| r.get(0),
-            )?;
-            Ok(1.5 + (links_cnt as f64) * 0.5)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::EmbeddingConfig;
-    use crate::embed::embed_pending_with;
     use crate::embed::Embedder;
+    use crate::embed::embed_pending_with;
     use crate::facts::remember;
     use crate::vault::put_page;
     use tempfile::TempDir;
@@ -1070,7 +1159,7 @@ mod tests {
     }
 
     #[test]
-    fn lexical_search_handles_filters_symbols_and_graph_decision_boosts() {
+    fn lexical_search_handles_filters_unknown_kind_symbols_and_graph_decision_boosts() {
         let tmp = TempDir::new().unwrap();
         let vault_dir = tmp.path().join("vault");
         let db = Db::open(tmp.path().join("brain.db"), &vault_dir).unwrap();
@@ -1158,6 +1247,37 @@ mod tests {
         assert_eq!(resp.hits[0].slug.as_deref(), Some("decisions/pool-unify"));
         assert!(resp.hits[0].signals.contains(&"decision".to_string()));
         assert!(resp.hits[0].signals.contains(&"graph".to_string()));
+
+        // Unknown `kind` filter (both param and inline) returns empty hits instead of falling back to All!
+        let unknown_param = search(
+            &db,
+            &cfg,
+            SearchParams {
+                query: "pool-unify".into(),
+                source: None,
+                kind: Some("totally_unknown_kind".into()),
+                lang: None,
+                limit: Some(5),
+                snippet_chars: None,
+            },
+        )
+        .unwrap();
+        assert!(unknown_param.hits.is_empty());
+
+        let unknown_inline = search(
+            &db,
+            &cfg,
+            SearchParams {
+                query: "kind:nonexistent pool-unify".into(),
+                source: None,
+                kind: None,
+                lang: None,
+                limit: Some(5),
+                snippet_chars: None,
+            },
+        )
+        .unwrap();
+        assert!(unknown_inline.hits.is_empty());
 
         // Inline filter `lang:ts` + camelCase identifier finds the TypeScript symbol.
         let sym_resp = search(
