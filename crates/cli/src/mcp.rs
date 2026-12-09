@@ -10,6 +10,15 @@ const SERVER_NAME: &str = "raven-brain";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL: &str = "2025-03-26";
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB max per JSON-RPC line
+const SHRINK_BUFFER_THRESHOLD: usize = 1024 * 1024; // shrink reusable buffer if > 1 MiB
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineRead {
+    Eof,
+    Line,
+    TooLong,
+}
 
 pub fn run_stdio(brain: &Brain) -> Result<()> {
     let stdin = io::stdin();
@@ -19,32 +28,144 @@ pub fn run_stdio(brain: &Brain) -> Result<()> {
     run_io(brain, reader, writer)
 }
 
-pub fn run_io<R: BufRead, W: Write>(brain: &Brain, mut reader: R, mut writer: W) -> Result<()> {
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            debug!("mcp stdio EOF; shutting down cleanly");
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
+pub fn run_io<R: BufRead, W: Write>(brain: &Brain, reader: R, writer: W) -> Result<()> {
+    run_io_capped(brain, reader, writer, MAX_LINE_BYTES)
+}
 
-        if let Some(response) = handle_line(brain, trimmed) {
-            let encoded = serde_json::to_string(&response)?;
-            if let Err(err) = writeln!(writer, "{encoded}").and_then(|()| writer.flush()) {
-                if err.kind() == io::ErrorKind::BrokenPipe {
-                    debug!("mcp stdout closed (broken pipe); exiting");
+fn run_io_capped<R: BufRead, W: Write>(
+    brain: &Brain,
+    mut reader: R,
+    mut writer: W,
+    max_line_bytes: usize,
+) -> Result<()> {
+    let mut raw_buf: Vec<u8> = Vec::new();
+    loop {
+        if raw_buf.capacity() > SHRINK_BUFFER_THRESHOLD {
+            raw_buf.clear();
+            raw_buf.shrink_to_fit();
+        }
+        match read_capped_line(&mut reader, &mut raw_buf, max_line_bytes)? {
+            LineRead::Eof => {
+                debug!("mcp stdio EOF; shutting down cleanly");
+                break;
+            }
+            LineRead::TooLong => {
+                warn!(max_line_bytes, "mcp line exceeded max byte limit");
+                let err = rpc_error(
+                    Value::Null,
+                    -32600,
+                    format!("Invalid Request: line exceeds {max_line_bytes} byte limit"),
+                );
+                if !write_response(&mut writer, &err)? {
                     break;
                 }
-                return Err(err.into());
+            }
+            LineRead::Line => {
+                let text = match std::str::from_utf8(&raw_buf) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        warn!("mcp invalid UTF-8 input: {err}");
+                        let resp = rpc_error(
+                            Value::Null,
+                            -32700,
+                            format!("Parse error: invalid UTF-8: {err}"),
+                        );
+                        if !write_response(&mut writer, &resp)? {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(response) = handle_line(brain, trimmed)
+                    && !write_response(&mut writer, &response)?
+                {
+                    break;
+                }
             }
         }
     }
     Ok(())
+}
+
+fn write_response<W: Write>(writer: &mut W, response: &Value) -> Result<bool> {
+    let encoded = serde_json::to_string(response)?;
+    if let Err(err) = writeln!(writer, "{encoded}").and_then(|()| writer.flush()) {
+        if err.kind() == io::ErrorKind::BrokenPipe {
+            debug!("mcp stdout closed (broken pipe); exiting");
+            return Ok(false);
+        }
+        return Err(err.into());
+    }
+    Ok(true)
+}
+
+/// Read one `\n`-delimited line into `buf` without allowing unbounded allocation.
+/// If the line exceeds `max_bytes`, drains the remaining bytes up to `\n` (or EOF)
+/// and returns `LineRead::TooLong`.
+fn read_capped_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<LineRead> {
+    buf.clear();
+    let mut read_any = false;
+    let mut exceeded = false;
+
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(slice) => slice,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            if !read_any {
+                return Ok(LineRead::Eof);
+            }
+            return Ok(if exceeded {
+                LineRead::TooLong
+            } else {
+                LineRead::Line
+            });
+        }
+        read_any = true;
+
+        let newline_pos = available.iter().position(|&b| b == b'\n');
+        let chunk_len = match newline_pos {
+            Some(pos) => pos + 1,
+            None => available.len(),
+        };
+
+        if !exceeded {
+            let payload_len = match newline_pos {
+                Some(pos) => pos,
+                None => chunk_len,
+            };
+            if buf.len().saturating_add(payload_len) > max_bytes {
+                exceeded = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(&available[..payload_len]);
+            }
+        }
+
+        reader.consume(chunk_len);
+
+        if newline_pos.is_some() {
+            return Ok(if exceeded {
+                LineRead::TooLong
+            } else {
+                LineRead::Line
+            });
+        }
+    }
+}
+
+fn is_valid_request_id(v: &Value) -> bool {
+    v.is_string() || v.is_number()
 }
 
 pub fn handle_line(brain: &Brain, line: &str) -> Option<Value> {
@@ -67,12 +188,15 @@ pub fn handle_line(brain: &Brain, line: &str) -> Option<Value> {
         }
     };
 
-    let has_id = obj.contains_key("id");
-    let id = obj.get("id").cloned().unwrap_or(Value::Null);
+    let raw_id = obj.get("id");
+    let safe_err_id = raw_id
+        .filter(|v| is_valid_request_id(v))
+        .cloned()
+        .unwrap_or(Value::Null);
 
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Some(rpc_error(
-            if has_id { id } else { Value::Null },
+            safe_err_id,
             -32600,
             "Invalid Request: jsonrpc must be \"2.0\"",
         ));
@@ -82,20 +206,33 @@ pub fn handle_line(brain: &Brain, line: &str) -> Option<Value> {
         Some(m) if !m.is_empty() => m,
         _ => {
             return Some(rpc_error(
-                if has_id { id } else { Value::Null },
+                safe_err_id,
                 -32600,
                 "Invalid Request: missing method",
             ));
         }
     };
 
-    let params = obj.get("params").cloned().unwrap_or(Value::Null);
+    let has_id = raw_id.is_some();
     debug!(method, has_id, "mcp request");
 
-    // Notifications receive no reply.
-    if method == "notifications/initialized" || !has_id {
+    // Suppress replies for all notifications (`notifications/*` even with `"id": null`, or omitted `id`).
+    if method.starts_with("notifications/") || !has_id {
         return None;
     }
+
+    let id = match raw_id {
+        Some(v) if is_valid_request_id(v) => v.clone(),
+        _ => {
+            return Some(rpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: `id` must be a string or number",
+            ));
+        }
+    };
+
+    let params = obj.get("params").cloned().unwrap_or(Value::Null);
 
     let reply = match method {
         "initialize" => Ok(handle_initialize(&params)),
@@ -371,7 +508,7 @@ pub fn tools_list_result() -> Value {
                         "kind": { "type": "string", "description": "chunk|symbol|fact|note|decision|doc|entity" },
                         "lang": { "type": "string" },
                         "limit": { "type": "integer", "minimum": 1 },
-                        "snippet_chars": { "type": "integer", "minimum": 50 }
+                        "snippet_chars": { "type": "integer", "minimum": 64 }
                     },
                     "required": ["query"]
                 }
@@ -533,7 +670,7 @@ pub fn tools_list_result() -> Value {
                         "from": { "type": "string" },
                         "to": { "type": "string" },
                         "source": { "type": "string" },
-                        "max_depth": { "type": "integer", "minimum": 1, "maximum": 10 }
+                        "max_depth": { "type": "integer", "minimum": 1, "maximum": 8 }
                     },
                     "required": ["from", "to"]
                 }
@@ -622,5 +759,82 @@ mod tests {
 
         let parse_err = handle_line(&brain, "{not json").expect("parse error response");
         assert_eq!(parse_err["error"]["code"], -32700);
+    }
+
+    #[test]
+    fn suppresses_all_notifications_and_validates_request_id() {
+        let tmp = TempDir::new().unwrap();
+        let brain = Brain::open(Some(tmp.path().to_path_buf())).unwrap();
+
+        // notifications/* suppressed even with explicit id: null or numeric id
+        assert!(
+            handle_line(
+                &brain,
+                r#"{"jsonrpc":"2.0","id":null,"method":"notifications/cancelled"}"#
+            )
+            .is_none()
+        );
+        assert!(
+            handle_line(
+                &brain,
+                r#"{"jsonrpc":"2.0","id":7,"method":"notifications/progress"}"#
+            )
+            .is_none()
+        );
+        // Any method without an id field is a notification
+        assert!(handle_line(&brain, r#"{"jsonrpc":"2.0","method":"ping"}"#).is_none());
+
+        // Non-notification invalid id types rejected with -32600 and id: null
+        for bad in [
+            r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":[1,2],"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":{"k":"v"},"method":"ping"}"#,
+        ] {
+            let resp = handle_line(&brain, bad).expect("invalid id error response");
+            assert_eq!(resp["id"], Value::Null, "bad={bad} resp={resp}");
+            assert_eq!(resp["error"]["code"], -32600, "bad={bad} resp={resp}");
+        }
+    }
+
+    #[test]
+    fn capped_reader_drains_oversized_and_survives_invalid_utf8() {
+        let tmp = TempDir::new().unwrap();
+        let brain = Brain::open(Some(tmp.path().to_path_buf())).unwrap();
+
+        let mut input: Vec<u8> = Vec::new();
+        // Line 1: oversized line (> 128 byte limit)
+        input.extend_from_slice(&vec![b'x'; 256]);
+        input.push(b'\n');
+        // Line 2: invalid UTF-8 bytes
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\xff\xfe\"}\n");
+        // Line 3: valid ping proving full recovery and clean line alignment
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\"}\n");
+
+        let mut out = Vec::new();
+        run_io_capped(&brain, io::Cursor::new(input), &mut out, 128).unwrap();
+
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3, "lines: {lines:?}");
+        assert_eq!(lines[0]["error"]["code"], -32600);
+        assert_eq!(lines[0]["id"], Value::Null);
+        assert_eq!(lines[1]["error"]["code"], -32700);
+        assert_eq!(lines[1]["id"], Value::Null);
+        assert_eq!(lines[2]["id"], 42);
+        assert_eq!(lines[2]["result"], json!({}));
+    }
+
+    #[test]
+    fn tool_schema_bounds_match_core() {
+        let list = tools_list_result();
+        let tools = list["tools"].as_array().unwrap();
+        let search = tools.iter().find(|t| t["name"] == "search").unwrap();
+        assert_eq!(search["inputSchema"]["properties"]["snippet_chars"]["minimum"], 64);
+        let flow = tools.iter().find(|t| t["name"] == "code_flow").unwrap();
+        assert_eq!(flow["inputSchema"]["properties"]["max_depth"]["maximum"], 8);
     }
 }
